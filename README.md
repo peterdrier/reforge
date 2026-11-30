@@ -1,20 +1,20 @@
 # Reforge
 
-Reforge measures technical debt in a C# solution. It opens the solution with Roslyn, scores each assembly on how much public surface, coupling and implementation complexity it carries, and reports the result as a number you can compare between two commits or chart over a repo's history. It also answers semantic questions about the code (references, callers, implementations) for AI coding assistants.
+Reforge measures technical debt in a C# solution. It opens the solution with Roslyn and scores each assembly on three things: how much it makes public, how tightly it is tied to other code, and how big and complex its insides are. The result is a number. You can compare it between two commits or chart it over a repo's history. Reforge also answers questions about the code (references, callers, implementations) for AI coding assistants.
 
 ## Install
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ```bash
 dotnet tool install --global Reforge     # upgrade: dotnet tool update --global Reforge
 ```
 
-Make sure `~/.dotnet/tools` (Linux/macOS) or `%USERPROFILE%\.dotnet\tools` (Windows) is on your `PATH`. Every command takes `--solution <path>`; without it, Reforge searches upward from the current directory for a `.slnx` or `.sln`.
+Make sure `~/.dotnet/tools` (Linux/macOS) or `%USERPROFILE%\.dotnet\tools` (Windows) is on your `PATH`. Every command takes `--solution <path>`. If you leave it out, Reforge looks in the current directory, then in each parent, for a `.slnx` or `.sln`.
 
 ## Score a PR
 
-Score the PR's base, then score its head against that result with `--baseline`:
+Score the PR's base first. Then score its head and pass in the base result with `--baseline`:
 
 ```bash
 git worktree add ../base "$(git merge-base origin/main HEAD)"
@@ -30,23 +30,23 @@ corpus: loc=18328 files=83 classes=147 interfaces=1 methods=598 cognitive avg=7.
 vs baseline (base.json): verdict=regressed improvement=False surface 1282->1283 (+1) implementationShape 11846->11875 (+29)
 ```
 
-- Lower is better. The two axes are compared separately, never netted against each other.
-- The verdict is one of `improved`, `neutral`, `regressed` or `traded`. `traded` means surface went down while implementation shape went up; it is listed under "Suspicious improvements", not counted as progress.
-- Score both trees with the same Reforge build, so the delta reflects the code and not a rule change.
-- After the totals, the report lists each section's points by rule and its top offenders with file and line (`--top <n>`, `--all`).
-- `--format markdown` renders the report as Markdown; `--format json` is the input for `--baseline` and for tooling.
+- Lower is better. The two axes are compared one at a time. A gain on one never cancels a loss on the other.
+- The verdict is one of `improved`, `neutral`, `regressed` or `traded`. `traded` means surface went down but implementation shape went up. It is listed under "Suspicious improvements" and does not count as progress.
+- Score both trees with the same Reforge build. That way the change in score comes from the code, not from a rule change.
+- After the totals, the report lists each section's points by rule, then its worst offenders with file and line (`--top <n>`, `--all`).
+- `--format markdown` prints the report as Markdown. `--format json` is what `--baseline` and other tools read.
 
-This repo scores its own PRs this way: see [`.github/workflows/self-score.yml`](.github/workflows/self-score.yml) and [`scripts/self-score-report.py`](scripts/self-score-report.py), which posts the delta as a PR comment.
+This repo scores its own PRs this way. See [`.github/workflows/self-score.yml`](.github/workflows/self-score.yml) and [`scripts/self-score-report.py`](scripts/self-score-report.py). The script posts the change in score as a PR comment.
 
 ## Track history
 
-`snapshot --by-assembly` writes one CSV row per section plus a `(solution)` rollup, stamped with the commit SHA and date. `--append` adds the rows to a history file.
+`snapshot --by-assembly` writes one CSV row per section, plus a `(solution)` row for the whole solution. Each row carries the commit SHA and date. `--append` adds the rows to a history file.
 
 ```bash
 reforge snapshot --by-assembly --append history.csv
 ```
 
-Run it once per commit to build a time series. For example, the last commit of each day since the repo started:
+Run it once per commit to build up a history. For example, this scores the last commit of each day since the repo started:
 
 ```bash
 day=$(git log --reverse --format=%cs | head -1)
@@ -67,65 +67,65 @@ commit_date,commit,section,loc_prod,cognitive_avg,exported_write_methods,tokens_
 2026-11-13T03:00:09+01:00,181d4fb5...,(solution),4585,1.17,85,76909,4565,2487,7052
 ```
 
-- Columns cover size (LOC, files, classes, methods), complexity (cognitive and cyclomatic), exported vs internal surface split by read/write, tokens, the score, and tests and coverage.
-- `--no-score` leaves the score columns empty and roughly halves the run time.
-- `--coverage <file>` attributes a Cobertura or dotCover DetailedXML report to each section.
-- `--format json` prints the rows as JSON, each with its top files by reach (`--top-files <n>`).
-- `--append` refuses a file whose header does not match the current schema. The `reforge_version` and `config_hash` columns tell rows scored under different rules apart.
+- Columns cover size (LOC, files, classes, methods), complexity (cognitive and cyclomatic), exported and internal surface split into reads and writes, tokens, the score, and tests and coverage.
+- `--no-score` leaves the score columns empty and cuts the run time roughly in half.
+- `--coverage <file>` reads a Cobertura or dotCover DetailedXML report and splits its coverage by section.
+- `--format json` prints the rows as JSON. Each row lists its top files by reach (`--top-files <n>`).
+- `--append` will not write to a file whose header does not match the current schema. The `reforge_version` and `config_hash` columns show which rows were scored under different rules.
 
-Without `--by-assembly`, `snapshot` writes a single solution-wide row.
+Without `--by-assembly`, `snapshot` writes one row for the whole solution.
 
 ## What the score measures
 
-A **section** is an assembly. Every non-test project is one; `X.Contracts` folds into `X`. Nothing needs configuring.
+A **section** is an assembly. Every non-test project is one, and `X.Contracts` counts as part of `X`. There is nothing to set up.
 
-The score has two axes, reported per section and summed into `total`:
+The score has two axes. Each is reported per section, and the two add up to `total`:
 
-- **Surface**: what the assembly exports, meaning declarations that are `public` all the way out. Exported methods are charged by behaviour (writes cost more than reads), with an extra charge when no other production assembly uses them. Public DTO, interface and parameter shapes are charged too.
-- **Coupling** (on the surface axis): cross-section use of repositories and services, project references a section's code actually uses, and project references it never uses.
-- **Implementation shape**: size and complexity, whatever the visibility. Each method pays a flat charge plus its cognitive complexity, taxed above a threshold. Sections and classes pay for size measured in tokens. Flag and mode parameters that switch a method's behaviour are charged.
+- **Surface**: what the assembly exports. That means declarations that are `public` all the way out. Exported methods are charged by what they do (writes cost more than reads). They cost extra when no other production assembly uses them. Public DTO, interface and parameter shapes are charged too.
+- **Coupling** (on the surface axis): use of repositories and services across sections, project references a section's code really uses, and project references it never uses.
+- **Implementation shape**: size and complexity, public or not. Each method pays a flat charge plus its cognitive complexity, which is taxed above a threshold. Sections and classes pay for their size, measured in tokens. Flag and mode parameters that switch what a method does are charged too.
 
-Alongside the score, each section reports size metrics, an exported/internal census, a test value (`testTotal`, never part of `total`) and, with `--coverage`, coverage. None of these feed the main score.
+Next to the score, each section also reports size metrics, a count of what is exported and what is internal, a test value (`testTotal`, never part of `total`) and, with `--coverage`, coverage. None of these count toward the main score.
 
-Useful `surface-score` options:
+Handy `surface-score` options:
 
-- `--explain` adds a one-line description of every rule that fired.
-- `--group <section>` and `--list-groups` narrow the report or list sections.
-- `--count-tokens` uses Anthropic's `count_tokens` API (`ANTHROPIC_API_KEY`) for exact token counts; otherwise tokens are estimated. Counts are cached (`--token-cache`).
-- `reforge.surface-score.json`, found upward from the solution or passed with `--config`, can override rule weights (0 disables a rule) and classifications. It is optional.
-- A solution that does not compile cleanly is not scored: Reforge exits with code 2. `--allow-degraded` scores it anyway and marks the result degraded.
+- `--explain` adds a one-line description of each rule that fired.
+- `--group <section>` narrows the report. `--list-groups` lists the sections.
+- `--count-tokens` gets exact token counts from Anthropic's `count_tokens` API (`ANTHROPIC_API_KEY`). Without it, tokens are estimated. Counts are cached (`--token-cache`).
+- `reforge.surface-score.json` is an optional config file. Reforge looks for it upward from the solution, or you can pass it with `--config`. It can change rule weights (0 turns a rule off) and classifications.
+- A solution that does not compile cleanly is not scored. Reforge exits with code 2. `--allow-degraded` scores it anyway and marks the result as degraded.
 
-`reforge section-shape` renders the same sections as an architecture report (interfaces, DTO anchors, cross-section use).
+`reforge section-shape` shows the same sections as an architecture report (interfaces, DTO anchors, cross-section use).
 
 ## Semantic queries
 
-Roslyn-backed lookups that find what grep misses (interface dispatch, `nameof()`, attribute arguments). Symbols can be a simple name, a qualified name, or `Type.Member`; an ambiguous name lists its candidates.
+These lookups use Roslyn, so they find what grep misses (interface dispatch, `nameof()`, attribute arguments). A symbol can be a simple name, a qualified name, or `Type.Member`. If a name matches more than one symbol, Reforge lists the candidates.
 
-| Command | Purpose |
+| Command | What it finds |
 |---------|---------|
 | `references <symbol>` | All references to a symbol |
 | `callers <method>` | Direct callers |
-| `call-chain <method>` | Transitive callers |
-| `implementations <interface>` | Types implementing an interface or abstract class |
-| `inheritors <type>` | Types deriving from a type |
+| `call-chain <method>` | Callers, their callers, and so on up |
+| `implementations <interface>` | Types that implement an interface or abstract class |
+| `inheritors <type>` | Types that derive from a type |
 | `members <type>` | Members with types, visibility and modifiers |
 | `dependencies <class>` | Types a class depends on |
-| `injected <type>` | Classes that inject a type via constructor |
+| `injected <type>` | Classes that take a type in their constructor |
 | `usages <type>` | Where a type is used, by kind |
-| `parameters --name X --type Y` | Parameters matching name and/or type |
-| `audit-surface <type>` | Per-method caller counts and body shape |
-| `audit-downstream <class>` | Per-method outbound calls, DbSet reads/writes and IO |
-| `misplaced` | Methods working mostly on another section's data |
-| `cycles` | Circular file dependencies |
-| `health` | Types ranked by refactoring risk |
+| `parameters --name X --type Y` | Parameters that match a name, a type, or both |
+| `audit-surface <type>` | For each method: caller count and body shape |
+| `audit-downstream <class>` | For each method: the calls it makes, DbSet reads/writes and IO |
+| `misplaced` | Methods that work mostly on another section's data |
+| `cycles` | Files that depend on each other in a loop |
+| `health` | Types ranked by how risky they are to refactor |
 
-Also available: `dbset-usage`, `ownership-violations`, `service-map`, `audit-auth`, `audit-cache`, `audit-immutable`, `audit-ef`. Run `reforge --help` for the full list.
+There are more: `dbset-usage`, `ownership-violations`, `service-map`, `audit-auth`, `audit-cache`, `audit-immutable`, `audit-ef`. Run `reforge --help` for the full list.
 
 Global options: `--format compact|json|markdown`, `--limit <n>`.
 
-For repeated queries, `reforge serve` keeps the workspace loaded and later commands relay to it (about 200 ms instead of seconds). `reforge stop` shuts it down; it also stops after 5 idle minutes (`--idle-timeout`).
+If you run many queries, `reforge serve` keeps the workspace loaded. Later commands hand off to it and take about 200 ms instead of seconds. `reforge stop` shuts it down. It also stops by itself after 5 idle minutes (`--idle-timeout`).
 
-`reforge install` registers Reforge as a Claude Code skill; `reforge skill` prints the usage guide.
+`reforge install` sets Reforge up as a Claude Code skill. `reforge skill` prints the usage guide.
 
 ## Development
 
