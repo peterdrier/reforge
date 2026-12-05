@@ -197,14 +197,14 @@ $skipped = if ($RetrySkipped) { Get-Commits '' } else { Get-Commits $SkippedLog 
 $seen = New-Object 'System.Collections.Generic.HashSet[string]'
 $slnInTree = Join-Path $Worktree $Solution
 
-Write-Host "Sampling $($dates.Count) dates from $($dates[0].ToString('yyyy-MM-dd')) back to $($dates[-1].ToString('yyyy-MM-dd')) on $tip"
+Write-Host "Sampling $($dates.Count) dates from $($dates[0].ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)) back to $($dates[-1].ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)) on $tip"
 Write-Host "Worktree: $Worktree"
 
 Invoke-Git @('-C', $Repo, 'worktree', 'add', '--detach', '--force', $Worktree, $tip) | Out-Null
 $counts = @{ added = 0; skipped = 0; known = 0 }
 try {
     foreach ($date in $dates) {
-        $day = $date.ToString('yyyy-MM-dd')
+        $day = $date.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
         $sha = (Invoke-Git @('-C', $Repo, 'rev-list', '-1', '--first-parent', "--before=$day 23:59:59", $tip)) | Select-Object -First 1
         if (-not $sha) { Write-Host "$day  no commit before this date; stopping"; break }
         if (-not $seen.Add($sha)) { continue }  # same commit as a later sampled date

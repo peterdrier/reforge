@@ -228,8 +228,10 @@ public class SnapshotBuildColumnsTests
     }
 
     /// <summary>
-    /// A comma-decimal culture must not leak into the CSV: "1,5" would split one cell into two
-    /// and shift every later column.
+    /// A comma-decimal culture must not leak into any CSV reforge writes: "1,5" would split one
+    /// cell into two and shift every later column. Covers all three writers: plain
+    /// <c>snapshot --append</c>, <c>snapshot --by-assembly</c> to stdout, and
+    /// <c>snapshot --by-assembly --append</c>, with every fractional column set.
     /// </summary>
     [Theory]
     [InlineData("de-DE")]
@@ -240,31 +242,40 @@ public class SnapshotBuildColumnsTests
         var (analyzed, _, _) = await SnapshotAnalyzer.AnalyzeAsync(_fixture.Solution, CancellationToken.None, health);
         var record = analyzed with { AvgReach = 1.5, CoreSizePct = 0.25, AvgFanOut = 2.5, AvgCyclomatic = 3.5, AvgClassLoc = 1234.5, LocProd = 12345 };
         var sections = (await SectionSnapshotAnalyzer.AnalyzeAsync(_fixture.Solution, null, CancellationToken.None, score: false, buildHealth: health))
-            .Select(r => r with { CognitiveAvg = 1.5, CyclomaticAvg = 2.5, LocProd = 12345 }).ToList();
-        var path = Path.Combine(Path.GetTempPath(), "reforge-culture-" + Guid.NewGuid().ToString("N") + ".csv");
+            .Select(r => r with { CognitiveAvg = 1.5, CyclomaticAvg = 2.5, TestMethodsPerClass = 3.25, TestTokenRatio = 0.5, LocProd = 12345 }).ToList();
+        var plainPath = Path.Combine(Path.GetTempPath(), "reforge-culture-" + Guid.NewGuid().ToString("N") + ".csv");
+        var sectionPath = Path.Combine(Path.GetTempPath(), "reforge-culture-" + Guid.NewGuid().ToString("N") + ".csv");
         var saved = System.Globalization.CultureInfo.CurrentCulture;
         try
         {
             System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo(culture);
             Assert.Equal(",", System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator);
 
-            Commands.SnapshotCommand.AppendCsv(record, path);
+            Commands.SnapshotCommand.AppendCsv(record, plainPath);
             var header = Commands.SnapshotCommand.CsvHeader;
-            var cells = File.ReadAllLines(path)[1].Split(',');
+            var cells = File.ReadAllLines(plainPath)[1].Split(',');
             Assert.Equal(header.Length, cells.Length);
-            Assert.Equal("1.500", cells[Array.IndexOf(header, "avg_reach")]);
-            Assert.Equal("1234.5", cells[Array.IndexOf(header, "avg_class_loc")]);
-            Assert.Equal("12345", cells[Array.IndexOf(header, "loc_prod")]);
+            string Plain(string column) => cells[Array.IndexOf(header, column)];
+            Assert.Equal(("1.500", "0.250000", "2.500", "3.500", "1234.5", "12345"),
+                (Plain("avg_reach"), Plain("core_size_pct"), Plain("avg_fanout"), Plain("avg_cyclomatic"), Plain("avg_class_loc"), Plain("loc_prod")));
 
             var sectionHeader = SectionSnapshotAnalyzer.CsvHeader;
-            var line = SectionSnapshotAnalyzer.ToCsv(sections, header: false).Split('\n')[0].TrimEnd('\r').Split(',');
+            SectionSnapshotAnalyzer.AppendCsv(sections, sectionPath);
+            var appended = File.ReadAllLines(sectionPath);
+            Assert.Equal(sections.Count + 1, appended.Length);
+            var stdout = SectionSnapshotAnalyzer.ToCsv(sections, header: true).Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.TrimEnd('\r')).ToArray();
+            Assert.Equal(appended, stdout);
+            var line = appended[1].Split(',');
             Assert.Equal(sectionHeader.Length, line.Length);
-            Assert.Equal("1.50", line[Array.IndexOf(sectionHeader, "cognitive_avg")]);
+            string Section(string column) => line[Array.IndexOf(sectionHeader, column)];
+            Assert.Equal(("1.50", "2.50", "3.250", "0.500", "12345"),
+                (Section("cognitive_avg"), Section("cyclomatic_avg"), Section("test_methods_per_class"), Section("test_token_ratio"), Section("loc_prod")));
         }
         finally
         {
             System.Globalization.CultureInfo.CurrentCulture = saved;
-            File.Delete(path);
+            File.Delete(plainPath);
+            File.Delete(sectionPath);
         }
     }
 }

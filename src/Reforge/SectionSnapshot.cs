@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -295,30 +294,25 @@ public static class SectionSnapshotAnalyzer
         {
             sb.AppendLine(string.Join(",", new[]
             {
-                r.CommitDate, r.Commit, Commands.SnapshotCommand.CsvEscape(r.Solution), Commands.SnapshotCommand.CsvEscape(r.Section),
-                Commands.SnapshotCommand.CsvEscape(r.ReforgeVersion), r.ConfigHash, I(r.LoadFailures),
-                I(r.ProjectsLoaded), I(r.ProjectsTotal), I(r.CompileErrors), I(r.UnresolvedRefs), B(r.Clean),
-                I(r.LocProd), I(r.Files), I(r.Classes), I(r.Interfaces), I(r.Methods),
-                F(r.CognitiveAvg), I(r.CognitiveP95), I(r.CognitiveMax),
-                F(r.CyclomaticAvg), I(r.CyclomaticP95), I(r.CyclomaticMax),
-                I(r.MaxClassLoc), Commands.SnapshotCommand.CsvEscape(r.MaxClassLocName),
-                I(r.ExportedTypes), I(r.InternalTypes),
-                I(r.ExportedReadMethods), I(r.ExportedWriteMethods), I(r.InternalReadMethods), I(r.InternalWriteMethods),
-                I(r.ExportedTypesUnusedExternally), I(r.ExportedMethodsUnusedExternally), I(r.ExportedWriteMethodsUnusedExternally),
-                I(r.TokensProd), r.TokensProdSource, I(r.TokensContracts), r.TokensContractsSource,
-                I(r.ScoreSurface), I(r.ScoreImplementation), I(r.ScoreTotal), I(r.SectionSizeCharge), I(r.ClassSizeCharge),
-                I(r.TestScore), I(r.TestLoc), I(r.TestFiles), I(r.TestMethods), F(r.TestMethodsPerClass, "F3"),
-                I(r.TokensTests), r.TokensTestsSource, F(r.TestTokenRatio, "F3"),
-                I(r.CoverageCovered), I(r.CoverageTotal), I(r.CoveragePercent)
+                r.CommitDate, r.Commit, Csv.Escape(r.Solution), Csv.Escape(r.Section),
+                Csv.Escape(r.ReforgeVersion), r.ConfigHash, Csv.Cell(r.LoadFailures),
+                Csv.Cell(r.ProjectsLoaded), Csv.Cell(r.ProjectsTotal), Csv.Cell(r.CompileErrors), Csv.Cell(r.UnresolvedRefs), Csv.Cell(r.Clean),
+                Csv.Cell(r.LocProd), Csv.Cell(r.Files), Csv.Cell(r.Classes), Csv.Cell(r.Interfaces), Csv.Cell(r.Methods),
+                Csv.Cell(r.CognitiveAvg, "F2"), Csv.Cell(r.CognitiveP95), Csv.Cell(r.CognitiveMax),
+                Csv.Cell(r.CyclomaticAvg, "F2"), Csv.Cell(r.CyclomaticP95), Csv.Cell(r.CyclomaticMax),
+                Csv.Cell(r.MaxClassLoc), Csv.Escape(r.MaxClassLocName),
+                Csv.Cell(r.ExportedTypes), Csv.Cell(r.InternalTypes),
+                Csv.Cell(r.ExportedReadMethods), Csv.Cell(r.ExportedWriteMethods), Csv.Cell(r.InternalReadMethods), Csv.Cell(r.InternalWriteMethods),
+                Csv.Cell(r.ExportedTypesUnusedExternally), Csv.Cell(r.ExportedMethodsUnusedExternally), Csv.Cell(r.ExportedWriteMethodsUnusedExternally),
+                Csv.Cell(r.TokensProd), r.TokensProdSource, Csv.Cell(r.TokensContracts), r.TokensContractsSource,
+                Csv.Cell(r.ScoreSurface), Csv.Cell(r.ScoreImplementation), Csv.Cell(r.ScoreTotal), Csv.Cell(r.SectionSizeCharge), Csv.Cell(r.ClassSizeCharge),
+                Csv.Cell(r.TestScore), Csv.Cell(r.TestLoc), Csv.Cell(r.TestFiles), Csv.Cell(r.TestMethods), Csv.Cell(r.TestMethodsPerClass, "F3"),
+                Csv.Cell(r.TokensTests), r.TokensTestsSource, Csv.Cell(r.TestTokenRatio, "F3"),
+                Csv.Cell(r.CoverageCovered), Csv.Cell(r.CoverageTotal), Csv.Cell(r.CoveragePercent)
             }));
         }
         return sb.ToString();
     }
-
-    // Invariant: a comma decimal separator would split the cell. Null is an empty cell.
-    private static string I(int? v) => v?.ToString(CultureInfo.InvariantCulture) ?? "";
-    private static string B(bool v) => v ? "true" : "false";
-    private static string F(double? v, string format = "F2") => v?.ToString(format, CultureInfo.InvariantCulture) ?? "";
 
     /// <summary>
     /// Appends rows to a history file, writing the header first when the file is new or empty.

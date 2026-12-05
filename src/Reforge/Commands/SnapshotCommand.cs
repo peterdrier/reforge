@@ -1,6 +1,5 @@
 using System.CommandLine;
 using System.Diagnostics;
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
@@ -242,47 +241,39 @@ public static class SnapshotCommand
         {
             r.CommitDate,
             r.Commit,
-            CsvEscape(r.Solution),
-            r.LoadFailures.ToString(CultureInfo.InvariantCulture),
-            r.ProjectsLoaded.ToString(CultureInfo.InvariantCulture),
-            r.ProjectsTotal.ToString(CultureInfo.InvariantCulture),
-            r.CompileErrors.ToString(CultureInfo.InvariantCulture),
-            r.UnresolvedRefs.ToString(CultureInfo.InvariantCulture),
-            r.Clean ? "true" : "false",
-            r.LocProd.ToString(CultureInfo.InvariantCulture),
-            r.LocTest.ToString(CultureInfo.InvariantCulture),
-            r.FilesProd.ToString(CultureInfo.InvariantCulture),
-            r.FilesTest.ToString(CultureInfo.InvariantCulture),
-            r.Classes.ToString(CultureInfo.InvariantCulture),
-            r.Interfaces.ToString(CultureInfo.InvariantCulture),
-            r.AvgReach.ToString("F3", CultureInfo.InvariantCulture),
-            r.P95Reach.ToString(CultureInfo.InvariantCulture),
-            r.MaxReach.ToString(CultureInfo.InvariantCulture),
-            CsvEscape(r.MaxReachFile),
-            r.CoreSizePct.ToString("F6", CultureInfo.InvariantCulture),
-            r.CoreFileCount.ToString(CultureInfo.InvariantCulture),
-            r.CycleCount.ToString(CultureInfo.InvariantCulture),
-            r.AvgFanOut.ToString("F3", CultureInfo.InvariantCulture),
-            r.MaxFanOut.ToString(CultureInfo.InvariantCulture),
-            CsvEscape(r.MaxFanOutFile),
-            r.AvgCyclomatic.ToString("F3", CultureInfo.InvariantCulture),
-            r.P95Cyclomatic.ToString(CultureInfo.InvariantCulture),
-            r.MaxCyclomatic.ToString(CultureInfo.InvariantCulture),
-            CsvEscape(r.MaxCyclomaticMethod),
-            r.AvgClassLoc.ToString("F1", CultureInfo.InvariantCulture),
-            r.P95ClassLoc.ToString(CultureInfo.InvariantCulture),
-            r.MaxClassLoc.ToString(CultureInfo.InvariantCulture),
-            CsvEscape(r.MaxClassLocName)
+            Csv.Escape(r.Solution),
+            Csv.Cell(r.LoadFailures),
+            Csv.Cell(r.ProjectsLoaded),
+            Csv.Cell(r.ProjectsTotal),
+            Csv.Cell(r.CompileErrors),
+            Csv.Cell(r.UnresolvedRefs),
+            Csv.Cell(r.Clean),
+            Csv.Cell(r.LocProd),
+            Csv.Cell(r.LocTest),
+            Csv.Cell(r.FilesProd),
+            Csv.Cell(r.FilesTest),
+            Csv.Cell(r.Classes),
+            Csv.Cell(r.Interfaces),
+            Csv.Cell(r.AvgReach, "F3"),
+            Csv.Cell(r.P95Reach),
+            Csv.Cell(r.MaxReach),
+            Csv.Escape(r.MaxReachFile),
+            Csv.Cell(r.CoreSizePct, "F6"),
+            Csv.Cell(r.CoreFileCount),
+            Csv.Cell(r.CycleCount),
+            Csv.Cell(r.AvgFanOut, "F3"),
+            Csv.Cell(r.MaxFanOut),
+            Csv.Escape(r.MaxFanOutFile),
+            Csv.Cell(r.AvgCyclomatic, "F3"),
+            Csv.Cell(r.P95Cyclomatic),
+            Csv.Cell(r.MaxCyclomatic),
+            Csv.Escape(r.MaxCyclomaticMethod),
+            Csv.Cell(r.AvgClassLoc, "F1"),
+            Csv.Cell(r.P95ClassLoc),
+            Csv.Cell(r.MaxClassLoc),
+            Csv.Escape(r.MaxClassLocName)
         };
         sb.AppendLine(string.Join(",", row));
         File.AppendAllText(path, sb.ToString());
-    }
-
-    internal static string CsvEscape(string value)
-    {
-        if (string.IsNullOrEmpty(value)) return "";
-        if (value.Contains(',') || value.Contains('"') || value.Contains('\n'))
-            return "\"" + value.Replace("\"", "\"\"") + "\"";
-        return value;
     }
 }
