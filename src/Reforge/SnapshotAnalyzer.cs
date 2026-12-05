@@ -7,6 +7,12 @@ public sealed record SnapshotRecord(
     string CommitDate,
     string Commit,
     string Solution,
+    int LoadFailures,
+    int ProjectsLoaded,
+    int ProjectsTotal,
+    int CompileErrors,
+    int UnresolvedRefs,
+    bool Clean,
     int LocProd,
     int LocTest,
     int FilesProd,
@@ -36,8 +42,9 @@ public sealed record SnapshotRecord(
 public static class SnapshotAnalyzer
 {
     public static async Task<(SnapshotRecord Record, FileDependencyGraph Graph, List<int[]> Sccs)> AnalyzeAsync(
-        Solution solution, CancellationToken ct)
+        Solution solution, CancellationToken ct, BuildHealth? buildHealth = null)
     {
+        buildHealth ??= await BuildInspector.InspectAsync(solution, 25, ct);
         var graph = await FileDependencyGraph.BuildAsync(solution, ct);
 
         // SCCs & per-file reach.
@@ -167,6 +174,12 @@ public static class SnapshotAnalyzer
             CommitDate: TryGetGitCommitDate(solution),
             Commit: TryGetGitCommit(solution),
             Solution: Path.GetFileName(solution.FilePath ?? ""),
+            LoadFailures: buildHealth.LoadFailures,
+            ProjectsLoaded: buildHealth.ProjectsLoaded,
+            ProjectsTotal: buildHealth.ProjectsTotal,
+            CompileErrors: buildHealth.CompilationErrorCount,
+            UnresolvedRefs: buildHealth.UnresolvedReferenceCount,
+            Clean: !buildHealth.Degraded,
             LocProd: graph.TotalProdLoc,
             LocTest: graph.TotalTestLoc,
             FilesProd: graph.Files.Count,

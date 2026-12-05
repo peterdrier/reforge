@@ -33,6 +33,12 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     public TokenMeasurer? Tokens { get; init; }
 
+    /// <summary>
+    /// Build health the caller already inspected, so the report carries it without a second
+    /// inspection: binding every method body for diagnostics is cached by nothing.
+    /// </summary>
+    public BuildHealth? KnownBuildHealth { get; init; }
+
     public async Task<ScoreReport> ScoreAsync(Solution solution, CancellationToken ct, int maxBuildDiagnostics = 25)
     {
         var report = new ScoreReport();
@@ -201,7 +207,7 @@ public sealed partial class SurfaceScoreEngine
         // Build health: detect a degraded (unbuilt/erroring) compilation so a partial
         // score is never mistaken for a complete one. Reuses the per-project compilations
         // the passes above already realized (Roslyn caches them), so this is near-free.
-        report.BuildHealth = await BuildInspector.InspectAsync(solution, maxBuildDiagnostics, ct);
+        report.BuildHealth = KnownBuildHealth ?? await BuildInspector.InspectAsync(solution, maxBuildDiagnostics, ct);
 
         return report;
     }

@@ -53,8 +53,15 @@ public static class SnapshotCommand
                 result.AddError($"--top-files must be 0 or more, not {result.GetValueOrDefault<int>()}.");
         });
 
+        var allowDegradedOption = new Option<bool>("--allow-degraded")
+        {
+            Description = "Snapshot even when a project failed to load or the solution did not compile cleanly. Without this, " +
+                          "a degraded build prints and appends nothing and exits 2. With it, the rows are written with clean=false and the exit code is 0."
+        };
+
         var command = new Command("snapshot", "One-row macro-scale code health record for time-series charting")
         {
+            allowDegradedOption,
             appendOption,
             byAssemblyOption,
             coverageOption,
@@ -71,11 +78,41 @@ public static class SnapshotCommand
             var appendPath = parseResult.GetValue(appendOption);
             var byAssembly = parseResult.GetValue(byAssemblyOption);
             var coveragePath = parseResult.GetValue(coverageOption);
+            var allowDegraded = parseResult.GetValue(allowDegradedOption);
             var sw = Stopwatch.StartNew();
+
+            // Checked before the workspace opens, so a history file from another schema fails in
+            // a second rather than after the whole analysis.
+            if (appendPath is not null)
+            {
+                try { CheckAppendHeader(appendPath, byAssembly ? SectionSnapshotAnalyzer.CsvHeader : CsvHeader); }
+                catch (InvalidDataException e)
+                {
+                    Console.Error.WriteLine($"ERROR: {e.Message}");
+                    return 1;
+                }
+            }
 
             var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
             using (handle)
             {
+                // A history row from a tree that did not restore is the worst kind of wrong: every
+                // unresolved type drops out of the counts, so a broken era scores better than it is.
+                // Inspected before the analysis, so a refused tree skips it.
+                var buildHealth = await BuildInspector.InspectAsync(solution, 25, cancellationToken);
+                if (buildHealth.Degraded)
+                {
+                    if (!allowDegraded)
+                    {
+                        sw.Stop();
+                        Telemetry.Log("snapshot",
+                            $"refused=degraded-build loadFailures={buildHealth.LoadFailures} errors={buildHealth.CompilationErrorCount} unresolved={buildHealth.UnresolvedReferenceCount}",
+                            0, sw.ElapsedMilliseconds);
+                        return DegradedBuildGate.Refuse(buildHealth, "snapshot", Console.Error);
+                    }
+                    DegradedBuildGate.Warn(buildHealth, "snapshot", Console.Error);
+                }
+
                 if (byAssembly)
                 {
                     var topFiles = parseResult.GetValue(topFilesOption);
@@ -83,7 +120,7 @@ public static class SnapshotCommand
                     if (format != OutputFormat.Json || appendPath is not null) topFiles = 0;
                     using var tokens = TokenSession.Open(parseResult.GetValue(countTokensOption), parseResult.GetValue(tokenCacheOption), Console.Error);
                     var rows = await SectionSnapshotAnalyzer.AnalyzeAsync(solution, coveragePath, cancellationToken,
-                        score: !parseResult.GetValue(noScoreOption), tokens: tokens.Measurer, topFiles: topFiles);
+                        score: !parseResult.GetValue(noScoreOption), tokens: tokens.Measurer, topFiles: topFiles, buildHealth: buildHealth);
                     tokens.Save(Console.Error);
                     if (appendPath is not null)
                     {
@@ -104,10 +141,10 @@ public static class SnapshotCommand
                     }
                     sw.Stop();
                     Telemetry.Log("snapshot", Path.GetFileName(solution.FilePath ?? ""), rows.Count, sw.ElapsedMilliseconds);
-                    return;
+                    return 0;
                 }
 
-                var (record, _, _) = await SnapshotAnalyzer.AnalyzeAsync(solution, cancellationToken);
+                var (record, _, _) = await SnapshotAnalyzer.AnalyzeAsync(solution, cancellationToken, buildHealth);
 
                 if (appendPath is not null)
                 {
@@ -125,6 +162,7 @@ public static class SnapshotCommand
 
                 sw.Stop();
                 Telemetry.Log("snapshot", record.Solution, 1, sw.ElapsedMilliseconds);
+                return 0;
             }
         });
 
@@ -136,6 +174,7 @@ public static class SnapshotCommand
         var label = string.IsNullOrEmpty(r.Commit) ? r.Solution : $"{r.Solution} @ {r.Commit}";
         var dateLabel = string.IsNullOrEmpty(r.CommitDate) ? "unknown" : r.CommitDate[..10];
         Console.WriteLine($"reforge snapshot — {label} ({dateLabel})");
+        Console.WriteLine($"  build              {(r.Clean ? "clean" : "DEGRADED")}      projects {r.ProjectsLoaded}/{r.ProjectsTotal}   load failures {r.LoadFailures}   compile errors {r.CompileErrors}   unresolved {r.UnresolvedRefs}");
         Console.WriteLine("  size");
         Console.WriteLine($"    loc (prod)       {r.LocProd,10:N0}      files       {r.FilesProd,6:N0}");
         Console.WriteLine($"    loc (tests)      {r.LocTest,10:N0}      files       {r.FilesTest,6:N0}");
@@ -160,9 +199,10 @@ public static class SnapshotCommand
         Console.WriteLine(json);
     }
 
-    private static readonly string[] CsvHeader =
+    internal static readonly string[] CsvHeader =
     [
         "commit_date", "commit", "solution",
+        "load_failures", "projects_loaded", "projects_total", "compile_errors", "unresolved_refs", "clean",
         "loc_prod", "loc_test", "files_prod", "files_test",
         "classes", "interfaces",
         "avg_reach", "p95_reach", "max_reach", "max_reach_file",
@@ -172,9 +212,28 @@ public static class SnapshotCommand
         "avg_class_loc", "p95_class_loc", "max_class_loc", "max_class_loc_name"
     ];
 
-    private static void AppendCsv(SnapshotRecord r, string path)
+    /// <summary>
+    /// True when <paramref name="path"/> is new or empty, so the header has to be written. A file
+    /// whose first line is not <paramref name="header"/> is refused rather than appended to: rows
+    /// wider or narrower than the header would mislabel every later column, and the mismatch would
+    /// not show until something charted it.
+    /// </summary>
+    internal static bool CheckAppendHeader(string path, string[] header)
     {
-        bool writeHeader = !File.Exists(path) || new FileInfo(path).Length == 0;
+        if (!File.Exists(path) || new FileInfo(path).Length == 0) return true;
+        var expected = string.Join(",", header);
+        using var reader = new StreamReader(path);
+        var first = (reader.ReadLine() ?? "").TrimEnd('\r');
+        if (!string.Equals(first, expected, StringComparison.Ordinal))
+            throw new InvalidDataException(
+                $"{path}: header does not match this version's {header.Length} columns " +
+                $"(file has {first.Split(',').Length}); start a new file for this schema rather than mixing row widths.");
+        return false;
+    }
+
+    internal static void AppendCsv(SnapshotRecord r, string path)
+    {
+        bool writeHeader = CheckAppendHeader(path, CsvHeader);
         var sb = new StringBuilder();
         if (writeHeader) sb.AppendLine(string.Join(",", CsvHeader));
 
@@ -182,41 +241,39 @@ public static class SnapshotCommand
         {
             r.CommitDate,
             r.Commit,
-            r.Solution,
-            r.LocProd.ToString(),
-            r.LocTest.ToString(),
-            r.FilesProd.ToString(),
-            r.FilesTest.ToString(),
-            r.Classes.ToString(),
-            r.Interfaces.ToString(),
-            r.AvgReach.ToString("F3"),
-            r.P95Reach.ToString(),
-            r.MaxReach.ToString(),
-            CsvEscape(r.MaxReachFile),
-            r.CoreSizePct.ToString("F6"),
-            r.CoreFileCount.ToString(),
-            r.CycleCount.ToString(),
-            r.AvgFanOut.ToString("F3"),
-            r.MaxFanOut.ToString(),
-            CsvEscape(r.MaxFanOutFile),
-            r.AvgCyclomatic.ToString("F3"),
-            r.P95Cyclomatic.ToString(),
-            r.MaxCyclomatic.ToString(),
-            CsvEscape(r.MaxCyclomaticMethod),
-            r.AvgClassLoc.ToString("F1"),
-            r.P95ClassLoc.ToString(),
-            r.MaxClassLoc.ToString(),
-            CsvEscape(r.MaxClassLocName)
+            Csv.Escape(r.Solution),
+            Csv.Cell(r.LoadFailures),
+            Csv.Cell(r.ProjectsLoaded),
+            Csv.Cell(r.ProjectsTotal),
+            Csv.Cell(r.CompileErrors),
+            Csv.Cell(r.UnresolvedRefs),
+            Csv.Cell(r.Clean),
+            Csv.Cell(r.LocProd),
+            Csv.Cell(r.LocTest),
+            Csv.Cell(r.FilesProd),
+            Csv.Cell(r.FilesTest),
+            Csv.Cell(r.Classes),
+            Csv.Cell(r.Interfaces),
+            Csv.Cell(r.AvgReach, "F3"),
+            Csv.Cell(r.P95Reach),
+            Csv.Cell(r.MaxReach),
+            Csv.Escape(r.MaxReachFile),
+            Csv.Cell(r.CoreSizePct, "F6"),
+            Csv.Cell(r.CoreFileCount),
+            Csv.Cell(r.CycleCount),
+            Csv.Cell(r.AvgFanOut, "F3"),
+            Csv.Cell(r.MaxFanOut),
+            Csv.Escape(r.MaxFanOutFile),
+            Csv.Cell(r.AvgCyclomatic, "F3"),
+            Csv.Cell(r.P95Cyclomatic),
+            Csv.Cell(r.MaxCyclomatic),
+            Csv.Escape(r.MaxCyclomaticMethod),
+            Csv.Cell(r.AvgClassLoc, "F1"),
+            Csv.Cell(r.P95ClassLoc),
+            Csv.Cell(r.MaxClassLoc),
+            Csv.Escape(r.MaxClassLocName)
         };
         sb.AppendLine(string.Join(",", row));
         File.AppendAllText(path, sb.ToString());
-    }
-
-    internal static string CsvEscape(string value)
-    {
-        if (string.IsNullOrEmpty(value)) return "";
-        if (value.Contains(',') || value.Contains('"') || value.Contains('\n'))
-            return "\"" + value.Replace("\"", "\"\"") + "\"";
-        return value;
     }
 }
