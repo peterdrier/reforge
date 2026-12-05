@@ -122,8 +122,9 @@ public sealed partial class SurfaceScoreEngine
         ScoreDurableSurface(classified, report, analyzedAssemblies, behaviour);
 
         // Pass 2 — dependency use
-        var pricedSectionPairs = ScoreDependencyUse(classified, typesByDisplay, report);
-        await ScoreProjectReferencesAsync(solution, report, pricedSectionPairs, ct);
+        var structure = await AssemblyStructure.GetAsync(solution, ct);
+        var pricedSectionPairs = ScoreDependencyUse(classified, typesByDisplay, report, structure);
+        await ScoreProjectReferencesAsync(solution, report, pricedSectionPairs, structure, ct);
 
         // Pass 3 — signature shape (surface axis)
         await ScoreSignatureShape(classified, report, ct);

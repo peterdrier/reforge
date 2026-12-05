@@ -14,13 +14,18 @@ public sealed partial class SurfaceScoreEngine
     /// would have turned "make it internal" into a way to shed the penalty for free — the same
     /// gaming the effective-accessibility rule exists to close. Same reasoning for
     /// writeCapableInterfaceUsedReadOnly and duplicateDbSetOwner.
+    /// <para>An interface belongs to the section of its only production implementation (see
+    /// <see cref="AssemblyStructure.HomeAssemblyOf"/>), wherever it is declared: parking a section's
+    /// interface in a shared assembly does not make injecting it cheaper. One the caller's own section
+    /// declares stays the caller's: it is an extension point the caller consumes.</para>
     /// </summary>
     /// <returns>The (consumer section, dependency section) pairs charged, which already price the
     /// project reference between them.</returns>
     private HashSet<(string From, string To)> ScoreDependencyUse(
         List<ClassifiedType> classified,
         Dictionary<string, ClassifiedType> typesByDisplay,
-        ScoreReport report)
+        ScoreReport report,
+        AssemblyStructure structure)
     {
         var priced = new HashSet<(string From, string To)>(SectionPairComparer.Instance);
         foreach (var c in classified)
@@ -35,8 +40,12 @@ public sealed partial class SurfaceScoreEngine
                     var depDisplay = SolutionClassifier.TypeKey(param.Type);
                     if (!typesByDisplay.TryGetValue(depDisplay, out var dep)) continue;
 
+                    // An interface the caller's own section declares stays there: it is the caller's extension point.
+                    var depGroup = !string.Equals(dep.Group, c.Group, StringComparison.OrdinalIgnoreCase)
+                        && structure.HomeAssemblyOf(dep.Type) is { } home
+                        && report.SectionByAssembly.TryGetValue(home, out var homeGroup) ? homeGroup : dep.Group;
                     // Same-group dependencies don't cost anything (or are zero-weighted).
-                    var sameGroup = string.Equals(dep.Group, c.Group, StringComparison.OrdinalIgnoreCase);
+                    var sameGroup = string.Equals(depGroup, c.Group, StringComparison.OrdinalIgnoreCase);
 
                     string? rule = null;
                     if (dep.Tags.Contains("repositoryInterface") || dep.Tags.Contains("repositoryImplementation"))
@@ -57,7 +66,7 @@ public sealed partial class SurfaceScoreEngine
                     var (file, line) = LocateMember(loc, c);
                     AddEntry(report, c.Group, rule, weight, c.Type, file, line,
                         $"{c.Type.Name} <- {param.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}");
-                    if (!sameGroup) priced.Add((c.Group, dep.Group));
+                    if (!sameGroup) priced.Add((c.Group, depGroup));
                 }
             }
         }

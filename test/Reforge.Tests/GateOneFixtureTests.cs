@@ -73,6 +73,10 @@ public class GateOneFixtureTests
             // than the deletion it competes with.) The harness compiles variants without csproj files.
             ["unusedProjectReference"] = "its fix deletes the reference and changes no code, so the total must fall",
             ["testSize"] = "it needs a section's tests to outgrow its production code, thousands of lines of synthetic tests",
+            // Two assemblies cannot reference each other, so two sections name each other only
+            // through a third assembly that folds into one of them; a variant has two. NamedReachTests
+            // prices it against the fold it exists to protect.
+            ["mutualSectionDependency"] = "a two-way section dependency needs a third assembly that folds into one side, and a variant has two",
         };
 
     /// <summary>

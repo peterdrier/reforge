@@ -95,7 +95,8 @@ public static class SolutionClassifier
         // Pass 2 — name the sections. Only type-declaring assemblies participate: a docs/tooling
         // project that ships no C# is not a section, and letting it into the prefix calculation
         // would strip nothing at all from the real ones.
-        var sectionByAssembly = AssemblySections.Resolve(collected.Select(c => c.Assembly));
+        var structure = await AssemblyStructure.GetAsync(solution, ct);
+        var sectionByAssembly = AssemblySections.Resolve(collected.Select(c => c.Assembly), structure.SatelliteHome);
 
         return collected
             .Select(c => new ClassifiedType(c.Type, sectionByAssembly[c.Assembly], c.Tags, c.File, c.Location))
@@ -770,8 +771,9 @@ public static class SolutionClassifier
 /// <summary>
 /// Maps assembly names to section names. Two rules, both purely structural:
 /// <list type="number">
-///   <item><c>&lt;X&gt;.Contracts</c> folds into <c>&lt;X&gt;</c> — a contracts assembly is the
-///         published face of its section, not a section of its own.</item>
+///   <item>A satellite folds into the assembly it is a satellite of (see
+///         <see cref="AssemblyStructure"/>): an assembly that only publishes interfaces another one
+///         implements is that section's published face, not a section of its own.</item>
 ///   <item>The dot-segment prefix shared by every assembly in the solution is stripped for display,
 ///         so <c>Humans.Store</c> reports as <c>Store</c>. When stripping would leave nothing (the
 ///         monolith assembly that IS the prefix), the last segment is kept.</item>
@@ -786,12 +788,13 @@ public static class AssemblySections
     /// prefix is a property of the set, not of one name). Pass only assemblies that declare
     /// types — an empty docs/tooling project would otherwise erase the shared prefix.
     /// </summary>
-    public static Dictionary<string, string> Resolve(IEnumerable<string> assemblyNames)
+    public static Dictionary<string, string> Resolve(IEnumerable<string> assemblyNames,
+        IReadOnlyDictionary<string, string>? satelliteHome = null)
     {
         var folded = assemblyNames
             .Where(n => !string.IsNullOrEmpty(n))
             .Distinct(StringComparer.Ordinal)
-            .ToDictionary(n => n, Fold, StringComparer.Ordinal);
+            .ToDictionary(n => n, n => Fold(n, satelliteHome), StringComparer.Ordinal);
         var segmented = folded.Values.Distinct(StringComparer.Ordinal).Select(v => v.Split('.')).ToList();
 
         int shared = segmented.Count == 0 ? 0 : segmented[0].Length;
@@ -812,7 +815,7 @@ public static class AssemblySections
         // segment) and `Company.Product.Product` (strips to its tail) both yield `Product`.
         // The grouping dictionaries downstream are case-insensitive, so that would silently
         // merge two unrelated assemblies into one section and pool their scores. Keyed on the
-        // FOLDED name, so the intended `X` + `X.Contracts` collapse is left alone.
+        // FOLDED name, so the intended satellite + home collapse is left alone.
         var collided = result
             .GroupBy(pair => pair.Value, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Select(pair => folded[pair.Key]).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
@@ -825,15 +828,23 @@ public static class AssemblySections
     }
 
     /// <summary>
-    /// Whether the assembly is a section's published-contracts assembly (<c>&lt;X&gt;.Contracts</c>) —
-    /// the one place a section's exported read API can live outside its own assembly.
+    /// Whether the assembly is named as a section's published-contracts assembly
+    /// (<c>&lt;X&gt;.Contracts</c>). A naming convention that labels where surface was declared
+    /// (<see cref="ScoreOrigin"/>); it does not decide sections.
     /// </summary>
     public static bool IsContractsAssembly(string assemblyName) =>
         assemblyName.EndsWith(ContractsSuffix, StringComparison.OrdinalIgnoreCase)
         && assemblyName.Length > ContractsSuffix.Length;
 
-    private static string Fold(string assemblyName) =>
-        IsContractsAssembly(assemblyName) ? assemblyName[..^ContractsSuffix.Length] : assemblyName;
+    /// <summary>The assembly at the end of the satellite chain, stopping before any assembly seen twice.</summary>
+    private static string Fold(string assemblyName, IReadOnlyDictionary<string, string>? satelliteHome)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal) { assemblyName };
+        var current = assemblyName;
+        while (satelliteHome?.TryGetValue(current, out var home) == true && seen.Add(home))
+            current = home;
+        return current;
+    }
 
     private static int CommonLeadingSegments(string[] a, string[] b)
     {

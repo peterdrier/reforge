@@ -135,7 +135,10 @@ public static class MisplacedAnalyzer
         var analyzedAssemblies = new HashSet<string>(
             classified.Select(c => c.Type.ContainingAssembly?.Name).OfType<string>(),
             StringComparer.Ordinal);
-        var sectionByAssembly = AssemblySections.Resolve(analyzedAssemblies);
+        var sectionByAssembly = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var c in classified)
+            if (c.Type.ContainingAssembly?.Name is { } assembly)
+                sectionByAssembly[assembly] = c.Group;
 
         // Types the config calls a DTO. A project can declare one by rule where the structural test
         // (IsDataCarrier) does not recognise the shape. Keyed by assembly + display name rather than by

@@ -2,6 +2,12 @@
 
 What changed and why. Newest first.
 
+## v0.35.0 - Charge what the code names
+
+- **`projectReference` charges 5 per other section a project's code names**, once per pair of sections, on any path. What the compiler reaches only through a used project's own use is reported (`projectReach` in JSON, an info diagnostic) and free; an interface counts toward the section of its only production implementation. A named section with no csproj line is reported, not charged.
+- **Satellites are found by structure, not by name**: an assembly whose interfaces another assembly implements, and that implements none of its own, folds into that section. `foldableSatellite` charges 25 when merging it would form no project cycle; `mutualSectionDependency` charges 20 per pair of sections that name each other.
+- **JSON carries `scoringVersion`**, and a baseline scored under another version is refused with a one-line message instead of compared. Humans: parent of 9dab53bb6 scores 77,400 (was 77,545); folding its two satellites moves it 42 down, all of it `foldableSatellite` -50 and `exportedUnusedExternally` +8.
+
 ## v0.34.0 - Top files per section
 
 - **`snapshot --by-assembly --format json` lists each row's top files** (`topFiles`: `file`, `reach`, `fanOut`), ranked by reach then fan-out, five by default (`--top-files <n>`, 0 to skip). The single solution-wide `maxReachFile` is always some section's composition root; the ranked list lets a consumer filter those out itself.

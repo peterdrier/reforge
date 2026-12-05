@@ -179,7 +179,12 @@ public static class SurfaceScoreCommand
                 BaselineComparison? baseline = null;
                 if (baselinePath is not null)
                 {
-                    if (File.Exists(baselinePath))
+                    if (File.Exists(baselinePath) && SurfaceScoreBaseline.VersionMismatch(baselinePath) is { } versionMessage)
+                    {
+                        Console.Error.WriteLine($"surface-score: {versionMessage}");
+                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-scoring-version", versionMessage));
+                    }
+                    else if (File.Exists(baselinePath))
                     {
                         baseline = SurfaceScoreBaseline.Compare(report, baselinePath);
                         report.SuspiciousImprovements.AddRange(baseline.Suspicious);
@@ -771,6 +776,7 @@ public static class SurfaceScoreCommand
         var payload = new
         {
             command = "surface-score",
+            scoringVersion = SurfaceScoreBaseline.ScoringVersion,
             total = report.Total,
             surfaceTotal = report.SurfaceTotal,
             implementationShapeTotal = report.ImplementationShapeTotal,
@@ -830,6 +836,22 @@ public static class SurfaceScoreCommand
                 .ToDictionary(kv => kv.Key, kv => kv.Value),
             ruleGlossary,
             groups,
+            projectReach = NullIfEmpty(report.ProjectReach
+                .Where(r => groupFilter is null || string.Equals(r.Section, groupFilter, StringComparison.OrdinalIgnoreCase))
+                .Select(r => new
+                {
+                    project = r.Project,
+                    section = r.Section,
+                    named = r.Named,
+                    undeclared = NullIfEmpty(r.Undeclared.ToArray()),
+                    closureOnly = NullIfEmpty(r.ClosureOnly.ToArray()),
+                    closureOnlyCount = r.ClosureOnly.Count,
+                    declaredUnnamed = NullIfEmpty(r.DeclaredUnnamed.ToArray())
+                }).ToArray()),
+            satellites = NullIfEmpty(report.Satellites
+                .Where(x => groupFilter is null || string.Equals(x.Section, groupFilter, StringComparison.OrdinalIgnoreCase))
+                .Select(x => new { satellite = x.Satellite, home = x.Home, section = x.Section, foldable = x.Foldable, cycleVia = x.CycleVia })
+                .ToArray()),
             topSymbols = symbolAggs,
             duplicateOwners = NullIfEmpty(report.DuplicateOwners),
             baseline = baselinePayload,

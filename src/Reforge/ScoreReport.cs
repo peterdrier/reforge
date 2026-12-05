@@ -19,10 +19,9 @@ public sealed record ScoreEntry(
     string? Detail)
 {
     /// <summary>
-    /// Which assembly of the section declared the scored symbol: <c>contracts</c> for a satellite
-    /// <c>&lt;Section&gt;.Contracts</c> assembly, <c>main</c> for everything else. Sections fold
-    /// their contracts assembly in (see <see cref="AssemblySections"/>) so both land in one group;
-    /// this keeps the origin the fold discards, because the two are not equally expensive.
+    /// Which assembly declared the scored symbol: <c>contracts</c> for an assembly named
+    /// <c>&lt;Section&gt;.Contracts</c>, <c>main</c> for everything else. A satellite folds into its
+    /// home's group (see <see cref="AssemblySections"/>); this keeps the origin the fold discards.
     /// </summary>
     public string Origin { get; init; } = ScoreOrigin.Main;
 
@@ -197,7 +196,7 @@ public sealed class ScoreReport
     /// </summary>
     public BuildHealth BuildHealth { get; set; } = new(false, 0, 0, false);
     /// <summary>
-    /// The solution's section names (one per analyzed assembly, <c>.Contracts</c> folded in) —
+    /// The solution's section names (one per analyzed assembly, satellites folded in):
     /// used by --list-groups and the missing-section diagnostic. Serialized as
     /// <c>configuredSections</c> for downstream consumers.
     /// </summary>
@@ -219,6 +218,34 @@ public sealed class ScoreReport
     /// removed read/service method (helper-extraction gaming).
     /// </summary>
     public List<HelperCandidate> HelperCandidates { get; set; } = new();
+    /// <summary>What each production project's code names in other sections, and what it reaches without naming.</summary>
+    public List<ProjectReach> ProjectReach { get; } = new();
+    /// <summary>Satellite assemblies, with the home each one folds into and whether folding it is possible.</summary>
+    public List<SatelliteFinding> Satellites { get; } = new();
+}
+
+/// <summary>
+/// One production project's reach into other sections. <see cref="Named"/> sections are what
+/// <c>projectReference</c> prices; the lists are reported and cost nothing.
+/// </summary>
+/// <param name="Undeclared">Named sections the csproj has no ProjectReference into.</param>
+/// <param name="ClosureOnly">Sections the compiler uses only because a used project uses them.</param>
+/// <param name="DeclaredUnnamed">csproj ProjectReferences the compiler uses but the code never names.</param>
+public sealed record ProjectReach(
+    string Project,
+    string Section,
+    IReadOnlyList<string> Named,
+    IReadOnlyList<string> Undeclared,
+    IReadOnlyList<string> ClosureOnly,
+    IReadOnlyList<string> DeclaredUnnamed);
+
+/// <summary>
+/// A satellite assembly and its home (see <see cref="AssemblyStructure"/>). Foldable when
+/// <see cref="CycleVia"/> is null: merging it into its home would leave the project graph acyclic.
+/// </summary>
+public sealed record SatelliteFinding(string Satellite, string Home, string Section, string? CycleVia)
+{
+    public bool Foldable => CycleVia is null;
 }
 
 public sealed record ScoreDiagnostic(string Level, string Code, string Message);
