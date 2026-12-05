@@ -804,6 +804,9 @@ public static class SurfaceScoreCommand
                 compilationErrorCount = report.BuildHealth.CompilationErrorCount,
                 unresolvedReferenceCount = report.BuildHealth.UnresolvedReferenceCount,
                 appearsUnbuilt = report.BuildHealth.AppearsUnbuilt,
+                loadFailures = report.BuildHealth.LoadFailures,
+                projectsLoaded = report.BuildHealth.ProjectsLoaded,
+                projectsTotal = report.BuildHealth.ProjectsTotal,
                 // Additive: the captured errors and the cap-truncation count. Null (and so
                 // omitted by WhenWritingNull) on a clean build — no new output when clean.
                 diagnostics = report.BuildHealth.Degraded

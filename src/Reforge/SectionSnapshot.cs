@@ -17,6 +17,8 @@ namespace Reforge;
 /// <c>ReforgeVersion</c> and <c>ConfigHash</c> tell rows scored under different rules apart. The
 /// main score columns are filled by a full scoring pass unless the run passed <c>--no-score</c>,
 /// which leaves them null; the size charges and the test score are priced off the token census either way.
+/// The build columns say whether the semantic model was complete: a row with <c>Clean</c> false was
+/// written under <c>--allow-degraded</c> and its numbers under-count whatever failed to resolve.
 /// </remarks>
 public sealed record SectionSnapshotRow(
     string CommitDate,
@@ -26,6 +28,11 @@ public sealed record SectionSnapshotRow(
     string ReforgeVersion,
     string ConfigHash,
     int LoadFailures,
+    int ProjectsLoaded,
+    int ProjectsTotal,
+    int CompileErrors,
+    int UnresolvedRefs,
+    bool Clean,
     int LocProd,
     int Files,
     int Classes,
@@ -93,13 +100,14 @@ public static class SectionSnapshotAnalyzer
     /// the file dependency graph and lists that many files per row.
     /// </summary>
     public static async Task<List<SectionSnapshotRow>> AnalyzeAsync(Solution solution, string? coveragePath, CancellationToken ct,
-        bool score = true, TokenMeasurer? tokens = null, SurfaceScoreConfig? config = null, int topFiles = 0)
+        bool score = true, TokenMeasurer? tokens = null, SurfaceScoreConfig? config = null, int topFiles = 0, BuildHealth? buildHealth = null)
     {
         var dir = LocationHelper.GetSolutionDirectory(solution);
         config ??= SurfaceScoreConfig.LoadOrDefault(null, dir, out _);
         var report = score
-            ? await new SurfaceScoreEngine(config, dir) { Tokens = tokens }.ScoreAsync(solution, ct)
+            ? await new SurfaceScoreEngine(config, dir) { Tokens = tokens, KnownBuildHealth = buildHealth }.ScoreAsync(solution, ct)
             : await CensusAsync(solution, config, dir, tokens, ct);
+        if (!score) report.BuildHealth = buildHealth ?? await BuildInspector.InspectAsync(solution, 25, ct);
 
         if (coveragePath is not null)
         {
@@ -115,7 +123,7 @@ public static class SectionSnapshotAnalyzer
             Path.GetFileName(solution.FilePath ?? ""),
             ReforgeVersion(),
             ConfigHash(config),
-            WorkspaceHelper.LoadFailures);
+            report.BuildHealth);
 
         var (topBySection, topOfSolution) = topFiles > 0
             ? await RankFilesAsync(solution, report.SectionByAssembly, topFiles, ct)
@@ -210,14 +218,15 @@ public static class SectionSnapshotAnalyzer
         return report;
     }
 
-    private sealed record Stamp(string CommitDate, string Commit, string Solution, string Version, string ConfigHash, int LoadFailures);
+    private sealed record Stamp(string CommitDate, string Commit, string Solution, string Version, string ConfigHash, BuildHealth Build);
 
     private static SectionSnapshotRow Row(
         Stamp st, string section, SectionMetrics m, SurfaceCensus s,
         TokenFigure prod, TokenFigure contracts, TokenFigure testTokens,
         (int Surface, int Implementation, int Total)? score, SizeCharges charges, TestValue test, SectionCoverage cov,
         IReadOnlyList<TopFile> topFiles) => new(
-        st.CommitDate, st.Commit, st.Solution, section, st.Version, st.ConfigHash, st.LoadFailures,
+        st.CommitDate, st.Commit, st.Solution, section, st.Version, st.ConfigHash, st.Build.LoadFailures,
+        st.Build.ProjectsLoaded, st.Build.ProjectsTotal, st.Build.CompilationErrorCount, st.Build.UnresolvedReferenceCount, !st.Build.Degraded,
         m.LocProd, m.Files, m.Classes, m.Interfaces, m.Methods,
         m.Cognitive.Avg, m.Cognitive.P95, m.Cognitive.Max,
         m.Cyclomatic.Avg, m.Cyclomatic.P95, m.Cyclomatic.Max,
@@ -263,6 +272,7 @@ public static class SectionSnapshotAnalyzer
     [
         "commit_date", "commit", "solution", "section",
         "reforge_version", "config_hash", "load_failures",
+        "projects_loaded", "projects_total", "compile_errors", "unresolved_refs", "clean",
         "loc_prod", "files", "classes", "interfaces", "methods",
         "cognitive_avg", "cognitive_p95", "cognitive_max",
         "cyclomatic_avg", "cyclomatic_p95", "cyclomatic_max",
@@ -287,6 +297,7 @@ public static class SectionSnapshotAnalyzer
             {
                 r.CommitDate, r.Commit, Commands.SnapshotCommand.CsvEscape(r.Solution), Commands.SnapshotCommand.CsvEscape(r.Section),
                 Commands.SnapshotCommand.CsvEscape(r.ReforgeVersion), r.ConfigHash, I(r.LoadFailures),
+                I(r.ProjectsLoaded), I(r.ProjectsTotal), I(r.CompileErrors), I(r.UnresolvedRefs), B(r.Clean),
                 I(r.LocProd), I(r.Files), I(r.Classes), I(r.Interfaces), I(r.Methods),
                 F(r.CognitiveAvg), I(r.CognitiveP95), I(r.CognitiveMax),
                 F(r.CyclomaticAvg), I(r.CyclomaticP95), I(r.CyclomaticMax),
@@ -306,6 +317,7 @@ public static class SectionSnapshotAnalyzer
 
     // Invariant: a comma decimal separator would split the cell. Null is an empty cell.
     private static string I(int? v) => v?.ToString(CultureInfo.InvariantCulture) ?? "";
+    private static string B(bool v) => v ? "true" : "false";
     private static string F(double? v, string format = "F2") => v?.ToString(format, CultureInfo.InvariantCulture) ?? "";
 
     /// <summary>
@@ -316,17 +328,7 @@ public static class SectionSnapshotAnalyzer
     /// </summary>
     public static void AppendCsv(IReadOnlyList<SectionSnapshotRow> rows, string path)
     {
-        bool writeHeader = !File.Exists(path) || new FileInfo(path).Length == 0;
-        if (!writeHeader)
-        {
-            var expected = string.Join(",", CsvHeader);
-            using var reader = new StreamReader(path);
-            var first = (reader.ReadLine() ?? "").TrimEnd('\r');
-            if (!string.Equals(first, expected, StringComparison.Ordinal))
-                throw new InvalidDataException(
-                    $"{path}: header does not match this version's {CsvHeader.Length} columns " +
-                    $"(file has {first.Split(',').Length}); start a new file for this schema rather than mixing row widths.");
-        }
+        bool writeHeader = Commands.SnapshotCommand.CheckAppendHeader(path, CsvHeader);
         File.AppendAllText(path, ToCsv(rows, writeHeader));
     }
 }

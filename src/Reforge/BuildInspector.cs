@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 
 namespace Reforge;
@@ -18,8 +21,8 @@ public sealed record BuildDiagnostic(
 
 /// <summary>
 /// Build-health of an analyzed solution. When <see cref="Degraded"/> is true the
-/// semantic model is incomplete (the solution did not compile cleanly), so any
-/// score computed against it is partial. <see cref="AppearsUnbuilt"/> only flavors
+/// semantic model is incomplete (a project failed to load, or the solution did not compile
+/// cleanly), so any score computed against it is partial. <see cref="AppearsUnbuilt"/> only flavors
 /// the warning wording; it is not the authoritative degraded signal.
 /// <see cref="Diagnostics"/> holds the deduped, capped list of the actual errors (empty
 /// when not degraded); <see cref="DiagnosticsTruncated"/> is how many were dropped by the cap.
@@ -32,6 +35,20 @@ public sealed record BuildHealth(
 {
     public IReadOnlyList<BuildDiagnostic> Diagnostics { get; init; } = Array.Empty<BuildDiagnostic>();
     public int DiagnosticsTruncated { get; init; }
+
+    /// <summary>Projects MSBuild could not load, with the workspace's message for each.</summary>
+    public int LoadFailures { get; init; }
+    public IReadOnlyList<string> LoadFailureMessages { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// C# projects the solution file lists, and how many of those the workspace holds. A project
+    /// that is missing contributes no types and no errors, so it deflates every metric silently.
+    /// </summary>
+    public int ProjectsLoaded { get; init; }
+    public int ProjectsTotal { get; init; }
+
+    /// <summary>True when every listed project loaded. Compile errors are the other half of <see cref="Degraded"/>.</summary>
+    public bool LoadComplete => LoadFailures == 0 && ProjectsLoaded >= ProjectsTotal;
 }
 
 /// <summary>
@@ -77,13 +94,88 @@ public static class BuildInspector
 
         var appearsUnbuilt = AppearsUnbuilt(solution.Projects.Select(p => p.FilePath));
         var (diagnostics, truncated) = DedupAndCap(raw, maxDiagnostics);
+        var (loadFailures, loadMessages, loaded, total) = InspectLoad(solution);
 
-        return new BuildHealth(errors > 0, errors, unresolved, appearsUnbuilt)
+        return new BuildHealth(errors > 0 || loadFailures > 0 || loaded < total, errors, unresolved, appearsUnbuilt)
         {
             Diagnostics = diagnostics,
-            DiagnosticsTruncated = truncated
+            DiagnosticsTruncated = truncated,
+            LoadFailures = loadFailures,
+            LoadFailureMessages = loadMessages,
+            ProjectsLoaded = loaded,
+            ProjectsTotal = total
         };
     }
+
+    /// <summary>
+    /// Load failures recorded when this solution was opened, and how many of the C# projects its
+    /// solution file lists are in the workspace. Failures recorded for a different open in this
+    /// process are not this solution's and are ignored.
+    /// </summary>
+    internal static (int Failures, IReadOnlyList<string> Messages, int Loaded, int Total) InspectLoad(Solution solution)
+    {
+        var opened = WorkspaceHelper.LastOpened;
+        var ours = opened is not null && string.Equals(opened.Value.SolutionFilePath, solution.FilePath, StringComparison.OrdinalIgnoreCase);
+        var listedFrom = ours ? opened!.Value.Requested : solution.FilePath;
+
+        var inWorkspace = new HashSet<string>(
+            solution.Projects.Where(p => p.FilePath is not null).Select(p => Path.GetFullPath(p.FilePath!)),
+            StringComparer.OrdinalIgnoreCase);
+        var listed = listedFrom is null || !File.Exists(listedFrom) ? null : ListedProjects(listedFrom);
+        // With no solution file to read (an in-memory workspace, or a kind this does not parse)
+        // there is no list to check against, so only the failures count.
+        var (loaded, total) = listed is null
+            ? (inWorkspace.Count, inWorkspace.Count)
+            : (listed.Count(inWorkspace.Contains), listed.Count);
+
+        return ours
+            ? (WorkspaceHelper.LoadFailures, WorkspaceHelper.LoadFailureMessages.ToList(), loaded, total)
+            : (0, Array.Empty<string>(), loaded, total);
+    }
+
+    private static readonly Regex SlnProjectLine =
+        new(@"^Project\(""\{[^}]+\}""\)\s*=\s*""[^""]*""\s*,\s*""(?<path>[^""]+)""", RegexOptions.Multiline);
+
+    /// <summary>
+    /// The full paths of the <c>.csproj</c> files a .sln, .slnx or .slnf lists, or null for any
+    /// other file. Solution folders and other project kinds are left out: reforge loads C# only.
+    /// </summary>
+    internal static IReadOnlyList<string>? ListedProjects(string solutionPath)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
+        IEnumerable<string> relative;
+        switch (Path.GetExtension(solutionPath).ToLowerInvariant())
+        {
+            case ".sln":
+                relative = SlnProjectLine.Matches(File.ReadAllText(solutionPath)).Select(m => m.Groups["path"].Value);
+                break;
+            case ".slnx":
+                relative = XDocument.Load(solutionPath).Descendants("Project")
+                    .Select(p => (string?)p.Attribute("Path")).OfType<string>();
+                break;
+            case ".slnf":
+                // The filter's project paths are relative to the solution it filters, not to itself.
+                using (var json = JsonDocument.Parse(File.ReadAllText(solutionPath), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }))
+                {
+                    var sln = json.RootElement.GetProperty("solution");
+                    var slnPath = sln.GetProperty("path").GetString() ?? "";
+                    dir = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(dir, ToLocal(slnPath))))!;
+                    relative = sln.GetProperty("projects").EnumerateArray().Select(p => p.GetString() ?? "").ToList();
+                }
+                break;
+            default:
+                return null;
+        }
+
+        return relative
+            .Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+            .Select(p => Path.GetFullPath(Path.Combine(dir, ToLocal(p))))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>Solution files write paths with backslashes; Linux and macOS need them flipped.</summary>
+    private static string ToLocal(string path) => path.Replace('\\', Path.DirectorySeparatorChar);
 
     /// <summary>
     /// Retains the error-severity diagnostics (the detail the counts throw away) across the
@@ -213,6 +305,9 @@ public static class BuildInspector
     public static string DescribeDegraded(BuildHealth h, string subject = "Surface-score")
     {
         var counts = $"{h.CompilationErrorCount} compile error(s), {h.UnresolvedReferenceCount} unresolved reference(s)";
+        if (!h.LoadComplete)
+            return $"Solution did not load cleanly ({h.LoadFailures} load failure(s), {h.ProjectsLoaded} of {h.ProjectsTotal} listed projects loaded, {counts}). " +
+                   $"{subject} is PARTIAL: types in the missing projects are absent from every metric. Restore and build the solution, then re-run.";
         return h.AppearsUnbuilt
             ? $"Solution appears unbuilt ({counts}). {subject} is PARTIAL: cross-section/DI/entity rules under-count. Run `dotnet build` first, then re-run."
             : $"Solution did not compile cleanly ({counts}). {subject} is PARTIAL: cross-section/DI/entity rules may under-count.";

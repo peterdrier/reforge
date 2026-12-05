@@ -18,9 +18,15 @@ public static class HealthCommand
             Description = "Filter by namespace prefix"
         };
 
+        var allowDegradedOption = new Option<bool>("--allow-degraded")
+        {
+            Description = "Rank types even when a project failed to load or the solution did not compile cleanly. Without this, " +
+                          "a degraded build prints nothing and exits 2: coupling and risk are read off the semantic model and under-count. With it, the exit code is 0."
+        };
+
         var command = new Command("health", "Analyze code health and rank types by refactoring risk")
         {
-            topOption, namespaceOption
+            topOption, namespaceOption, allowDegradedOption
         };
 
         command.SetAction(async (parseResult, cancellationToken) =>
@@ -30,11 +36,27 @@ public static class HealthCommand
             var limit = parseResult.GetValue(limitOption);
             var top = parseResult.GetValue(topOption);
             var ns = parseResult.GetValue(namespaceOption);
+            var allowDegraded = parseResult.GetValue(allowDegradedOption);
             var sw = Stopwatch.StartNew();
 
             var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
             using (handle)
             {
+                // The risk score is a score: same gate as surface-score and snapshot.
+                var buildHealth = await BuildInspector.InspectAsync(solution, 25, cancellationToken);
+                if (buildHealth.Degraded)
+                {
+                    if (!allowDegraded)
+                    {
+                        sw.Stop();
+                        Telemetry.Log("health",
+                            $"refused=degraded-build loadFailures={buildHealth.LoadFailures} errors={buildHealth.CompilationErrorCount} unresolved={buildHealth.UnresolvedReferenceCount}",
+                            0, sw.ElapsedMilliseconds);
+                        return DegradedBuildGate.Refuse(buildHealth, "health", Console.Error);
+                    }
+                    DegradedBuildGate.Warn(buildHealth, "health", Console.Error);
+                }
+
                 var solutionDir = LocationHelper.GetSolutionDirectory(solution);
                 var reports = await CodeHealthAnalyzer.AnalyzeAsync(solution, ns, cancellationToken);
 
@@ -53,6 +75,7 @@ public static class HealthCommand
 
                 sw.Stop();
                 Telemetry.Log("health", ns ?? "(all)", totalAnalyzed, sw.ElapsedMilliseconds);
+                return 0;
             }
         });
 

@@ -18,6 +18,18 @@ public static class WorkspaceHelper
     public static int LoadFailures => _loadFailures;
     private static int _loadFailures;
 
+    /// <summary>The message of each load failure counted in <see cref="LoadFailures"/>.</summary>
+    public static IReadOnlyList<string> LoadFailureMessages => _loadFailureMessages;
+    private static List<string> _loadFailureMessages = new();
+
+    /// <summary>
+    /// The path last opened cold (a .sln, .slnx or .slnf) and the <see cref="Solution.FilePath"/>
+    /// it produced. A .slnf opens as its parent .sln, so the opened path is the only record of which
+    /// projects were asked for. The pair also lets a caller tell whether the load failures above
+    /// belong to the solution in hand or to some other open in this process.
+    /// </summary>
+    internal static (string Requested, string? SolutionFilePath)? LastOpened { get; private set; }
+
     private sealed class NoOpDisposable : IDisposable
     {
         public void Dispose() { }
@@ -40,16 +52,24 @@ public static class WorkspaceHelper
         var resolved = solutionPath ?? FindSolutionFile();
 
         _loadFailures = 0;
+        var messages = new List<string>();
+        _loadFailureMessages = messages;
+        LastOpened = null;
         var workspace = MSBuildWorkspace.Create();
         workspace.RegisterWorkspaceFailedHandler(e =>
         {
-            if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure) Interlocked.Increment(ref _loadFailures);
+            if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure)
+            {
+                Interlocked.Increment(ref _loadFailures);
+                lock (messages) messages.Add(e.Diagnostic.Message);
+            }
             Console.Error.WriteLine($"workspace: {e.Diagnostic.Message}");
         });
 
         try
         {
             var solution = await workspace.OpenSolutionAsync(resolved);
+            LastOpened = (Path.GetFullPath(resolved), solution.FilePath);
             return (solution, workspace);
         }
         catch

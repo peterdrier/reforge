@@ -46,19 +46,15 @@ This repo scores its own PRs this way. See [`.github/workflows/self-score.yml`](
 reforge snapshot --by-assembly --append history.csv
 ```
 
-Run it once per commit to build up a history. For example, this scores the last commit of each day since the repo started:
+Each row also records the build it was taken from: `load_failures`, `projects_loaded` and `projects_total` (C# projects the solution file lists), `compile_errors`, `unresolved_refs` and `clean`. A tree that did not restore loses every type it cannot resolve, so its numbers look better than they are. `snapshot` therefore refuses an unclean build like `surface-score` does: exit 2, the causes on stderr, and no row. `--allow-degraded` writes the rows anyway with `clean=false`.
 
-```bash
-day=$(git log --reverse --format=%cs | head -1)
-while [ "$day" \< "$(date +%F)" ]; do
-  sha=$(git rev-list -1 --first-parent --before="$day 23:59:59" main)
-  git checkout -q "$sha" && dotnet restore -v q MyApp.slnx
-  reforge snapshot --by-assembly --solution MyApp.slnx --append ../history.csv
-  day=$(date -I -d "$day + 1 day")
-done
+[`scripts/history.ps1`](scripts/history.ps1) builds a history: weekly for a year (`-Weeks`), then monthly back to the first commit (`-Since`). It works in a separate git worktree, restores and builds each sampled commit (`nuget`/`msbuild` for packages.config and non-SDK projects, `dotnet` otherwise), checks every exit code, and runs the snapshot only on a build that succeeded. A failed restore, build or refused snapshot goes to `<output>-skipped.csv` with the reason. Re-running skips commits it has already done.
+
+```powershell
+./scripts/history.ps1 -Repo C:\src\MyApp -Solution MyApp.sln -Output C:\history\myapp.csv
 ```
 
-A few of the 49 columns, from the repo's test solution:
+A few of the 54 columns, from the repo's test solution:
 
 ```
 commit_date,commit,section,loc_prod,cognitive_avg,exported_write_methods,tokens_prod,score_surface,score_implementation,score_total
@@ -93,7 +89,7 @@ Handy `surface-score` options:
 - `--group <section>` narrows the report. `--list-groups` lists the sections.
 - `--count-tokens` gets exact token counts from Anthropic's `count_tokens` API (`ANTHROPIC_API_KEY`). Without it, tokens are estimated. Counts are cached (`--token-cache`).
 - `reforge.surface-score.json` is an optional config file. Reforge looks for it upward from the solution, or you can pass it with `--config`. It can change rule weights (0 turns a rule off) and classifications.
-- A solution that does not compile cleanly is not scored. Reforge exits with code 2. `--allow-degraded` scores it anyway and marks the result as degraded.
+- A solution that does not load or compile cleanly is not scored. Reforge exits with code 2. `--allow-degraded` scores it anyway and marks the result as degraded. `snapshot`, `section-shape` and `health` apply the same rule; query commands such as `references` and `callers` still run on a partial load.
 
 `reforge section-shape` shows the same sections as an architecture report (interfaces, DTO anchors, cross-section use).
 

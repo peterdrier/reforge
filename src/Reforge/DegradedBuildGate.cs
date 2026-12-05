@@ -27,6 +27,8 @@ public static class DegradedBuildGate
     /// </summary>
     public const int DegradedExitCode = 2;
 
+    private const int MaxLoadFailureLines = 10;
+
     /// <summary>
     /// Reports the refusal on stderr and returns <see cref="DegradedExitCode"/>. The caller must
     /// write <b>nothing</b> to stdout after this — that suppression is the point of the gate.
@@ -36,7 +38,7 @@ public static class DegradedBuildGate
         stderr.WriteLine($"ERROR: {BuildInspector.DescribeDegraded(health, Subject(command))}");
         stderr.WriteLine($"Refusing to print a {command} result computed from an incomplete semantic model.");
         WriteDiagnostics(health, stderr);
-        stderr.WriteLine("Fix the build and re-run, or pass --allow-degraded to analyze anyway (exit 0).");
+        stderr.WriteLine("Restore and build the solution and re-run, or pass --allow-degraded to analyze anyway (exit 0).");
         return DegradedExitCode;
     }
 
@@ -70,6 +72,13 @@ public static class DegradedBuildGate
     /// </summary>
     private static void WriteDiagnostics(BuildHealth health, TextWriter stderr)
     {
+        // Load failures first: a project that never loaded explains the compile errors in the
+        // projects that reference it, not the other way round.
+        foreach (var message in health.LoadFailureMessages.Take(MaxLoadFailureLines))
+            stderr.WriteLine($"  load  {message}");
+        if (health.LoadFailureMessages.Count > MaxLoadFailureLines)
+            stderr.WriteLine($"  (+{health.LoadFailureMessages.Count - MaxLoadFailureLines} more load failures)");
+
         foreach (var d in health.Diagnostics)
             stderr.WriteLine($"  {d.Id}  {d.File}:{d.Line}  {d.Message}  ({d.Project})");
 
