@@ -418,12 +418,13 @@ public class SolutionClassifierTests
     }
 
     [Fact]
-    public async Task ClassifyAsync_FoldsContractsAssemblyIntoParentSection()
+    public async Task ClassifyAsync_FoldsASatelliteAssemblyIntoItsHomeSection()
     {
         var classified = await ClassifyAsync();
 
-        // ICampServiceRead + CampInfo are declared in SampleSolution.Camp.Contracts; they must
-        // land in the SAME section as ICampSectionService over in SampleSolution.Camp.
+        // ICampServiceRead + CampInfo are declared in SampleSolution.Camp.Contracts, a satellite of
+        // SampleSolution.Camp (its interface is implemented there); they must land in the SAME
+        // section as ICampSectionService over in SampleSolution.Camp.
         Assert.Equal("Camp", Group(classified, "ICampServiceRead"));
         Assert.Equal("Camp", Group(classified, "CampInfo"));
         Assert.DoesNotContain(classified, c => c.Group.Contains("Contracts", StringComparison.OrdinalIgnoreCase));
@@ -466,13 +467,26 @@ public class SolutionClassifierTests
         Assert.Equal("Store", map["Humans.Store"]);
     }
 
-    [Fact]
-    public void AssemblySections_FoldsContractsIntoParent()
+    private static readonly Dictionary<string, string> StoreSatellite = new(StringComparer.Ordinal)
     {
-        var map = AssemblySections.Resolve(new[] { "Humans.Store", "Humans.Store.Contracts", "Humans.Web" });
+        ["Humans.Store.Contracts"] = "Humans.Store"
+    };
+
+    [Fact]
+    public void AssemblySections_FoldsASatelliteIntoItsHome()
+    {
+        var map = AssemblySections.Resolve(new[] { "Humans.Store", "Humans.Store.Contracts", "Humans.Web" }, StoreSatellite);
 
         Assert.Equal("Store", map["Humans.Store"]);
         Assert.Equal("Store", map["Humans.Store.Contracts"]);
+    }
+
+    [Fact]
+    public void AssemblySections_AContractsNameAlone_IsASectionOfItsOwn()
+    {
+        var map = AssemblySections.Resolve(new[] { "Humans.Store", "Humans.Store.Contracts", "Humans.Web" });
+
+        Assert.Equal("Store.Contracts", map["Humans.Store.Contracts"]);
     }
 
     [Fact]
@@ -480,7 +494,7 @@ public class SolutionClassifierTests
     {
         // The not-yet-split assembly IS the shared prefix; stripping would leave nothing, so it
         // keeps its last segment rather than collapsing to an empty section name.
-        var map = AssemblySections.Resolve(new[] { "Humans", "Humans.Store", "Humans.Store.Contracts" });
+        var map = AssemblySections.Resolve(new[] { "Humans", "Humans.Store", "Humans.Store.Contracts" }, StoreSatellite);
 
         Assert.Equal("Humans", map["Humans"]);
         Assert.Equal("Store", map["Humans.Store"]);
@@ -499,11 +513,11 @@ public class SolutionClassifierTests
     }
 
     [Fact]
-    public void AssemblySections_CollisionGuard_DoesNotBreakContractsFold()
+    public void AssemblySections_CollisionGuard_DoesNotBreakSatelliteFold()
     {
-        // The collision guard keys on the FOLDED name, so an intended `X` + `X.Contracts`
-        // collapse must survive it even when it looks like a duplicate section name.
-        var map = AssemblySections.Resolve(new[] { "Humans.Store", "Humans.Store.Contracts", "Humans.Web" });
+        // The collision guard keys on the FOLDED name, so an intended satellite + home collapse
+        // must survive it even when it looks like a duplicate section name.
+        var map = AssemblySections.Resolve(new[] { "Humans.Store", "Humans.Store.Contracts", "Humans.Web" }, StoreSatellite);
 
         Assert.Equal(map["Humans.Store"], map["Humans.Store.Contracts"]);
         Assert.Equal("Store", map["Humans.Store"]);

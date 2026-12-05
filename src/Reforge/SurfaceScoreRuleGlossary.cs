@@ -41,8 +41,10 @@ public static class SurfaceScoreRuleGlossary
         ["crossSectionConcreteService"] = "A class depends, through its constructor, on a concrete service class from another section rather than on an interface it publishes. Dearer than crossSectionFullService: the consumer binds the whole implementation.",
         ["crossSectionFullService"] = "A constructor dependency on a full-service interface owned by a different section.",
         ["crossSectionRepository"] = "A constructor dependency on a repository interface or implementation owned by a different section.",
-        ["projectReference"] = "A production project's compilation uses an assembly of another section, through a direct or a transitive ProjectReference, and no constructor-dependency rule already charges that pair; charged once per section reached.",
+        ["projectReference"] = "A production project's code names a type of another section (a bound symbol or expression type, type arguments and base types included, or a name in its views), through a declared or a transitive ProjectReference, and no constructor-dependency rule already charges that pair; charged once per section named. An interface belongs to the section of its only production implementation. Sections reached only through what a named project itself needs are reported, not charged.",
         ["unusedProjectReference"] = "A ProjectReference in a production project's csproj whose assembly nothing in that project's compilation uses.",
+        ["foldableSatellite"] = "An assembly that only publishes interfaces another production assembly (its home) implements could be merged into that home without forming a project-reference cycle; charged to the home's section. A satellite that breaks a cycle is free.",
+        ["mutualSectionDependency"] = "Two sections whose code names each other; charged once per pair, half to each section.",
         ["writeCapableInterfaceUsedReadOnly"] = "A class injects a full-service interface that is paired (by inheritance or by a same-namespace 'Read'-suffixed sibling) with a read-only interface, and every observed invocation on the injected dependency targets a method that also exists on the read interface.",
 
         // Signature shape
