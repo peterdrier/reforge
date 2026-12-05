@@ -32,7 +32,7 @@ vs baseline (base.json): verdict=regressed improvement=False surface 1282->1283 
 
 - Lower is better. The two axes are compared one at a time. A gain on one never cancels a loss on the other.
 - The verdict is one of `improved`, `neutral`, `regressed` or `traded`. `traded` means surface went down but implementation shape went up. It is listed under "Suspicious improvements" and does not count as progress.
-- Score both trees with the same Reforge build. That way the change in score comes from the code, not from a rule change.
+- Score both trees with the same Reforge build. That way the change in score comes from the code, not from a rule change. A baseline written under another `scoringVersion` is not compared.
 - After the totals, the report lists each section's points by rule, then its worst offenders with file and line (`--top <n>`, `--all`).
 - `--format markdown` prints the report as Markdown. `--format json` is what `--baseline` and other tools read.
 
@@ -73,12 +73,12 @@ Without `--by-assembly`, `snapshot` writes one row for the whole solution.
 
 ## What the score measures
 
-A **section** is an assembly. Every non-test project is one, and `X.Contracts` counts as part of `X`. There is nothing to set up.
+A **section** is an assembly. Every non-test project is one, except a satellite: a project that only publishes interfaces another project implements counts as part of that project. There is nothing to set up.
 
 The score has two axes. Each is reported per section, and the two add up to `total`:
 
 - **Surface**: what the assembly exports. That means declarations that are `public` all the way out. Exported methods are charged by what they do (writes cost more than reads). They cost extra when no other production assembly uses them. Public DTO, interface and parameter shapes are charged too.
-- **Coupling** (on the surface axis): use of repositories and services across sections, project references a section's code really uses, and project references it never uses.
+- **Coupling** (on the surface axis): use of repositories and services across sections, other sections a project's code names, project references it never uses, pairs of sections that name each other, and satellite projects that could be merged into their home.
 - **Implementation shape**: size and complexity, public or not. Each method pays a flat charge plus its cognitive complexity, which is taxed above a threshold. Sections and classes pay for their size, measured in tokens. Flag and mode parameters that switch what a method does are charged too.
 
 Next to the score, each section also reports size metrics, a count of what is exported and what is internal, a test value (`testTotal`, never part of `total`) and, with `--coverage`, coverage. None of these count toward the main score.

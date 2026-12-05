@@ -66,11 +66,12 @@ public sealed class SurfaceScoreConfig
         Default().Weights.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Multiplies every surface charge on a declaration in a satellite
-    /// <c>&lt;Section&gt;.Contracts</c> assembly. Default 1: a satellite contracts assembly is
-    /// the right shape for a section everything depends on, and doubling its surface made the hub
-    /// of a solution its worst-scoring section for doing the right thing. Set to 2 to price
-    /// reach — a satellite can be referenced without its implementation — on top of surface.
+    /// Multiplies every surface charge on a declaration in an assembly named
+    /// <c>&lt;Section&gt;.Contracts</c>. Default 1: a contracts assembly is the right shape for a
+    /// section everything depends on, and doubling its surface made the hub of a solution its
+    /// worst-scoring section for doing the right thing. Set to 2 to price reach (a contracts
+    /// assembly can be referenced without its implementation) on top of surface. Whether such an
+    /// assembly is needed at all is <c>foldableSatellite</c>'s question, decided by structure.
     /// </summary>
     /// <remarks>
     /// Credits and the implementation-shape axis are never scaled — see
@@ -341,11 +342,16 @@ public sealed class SurfaceScoreConfig
                 ["crossSectionConcreteService"] = 36,
                 ["crossSectionRepository"] = 75,
                 ["writeCapableInterfaceUsedReadOnly"] = 36,
-                // A floor per other section a project's compilation uses, however it reaches it,
-                // waived where a crossSection* rule already prices the pair; and per csproj
-                // ProjectReference it does not use, about a cross-section service injection.
+                // A floor per other section a project's code names, however it reaches it, waived
+                // where a crossSection* rule already prices the pair; and per csproj ProjectReference
+                // it does not use, about a cross-section service injection. A satellite project that
+                // could be merged into its home costs what a useless reference does; two sections
+                // naming each other cost a little less, enough that adding a back edge to make a
+                // satellite unfoldable does not pay.
                 ["projectReference"] = 5,
                 ["unusedProjectReference"] = 25,
+                ["foldableSatellite"] = 25,
+                ["mutualSectionDependency"] = 20,
 
                 // Signature shape (surface axis — method/return shape smells)
                 ["methodParameterOverflow"] = 1, // per param after 2

@@ -6,8 +6,8 @@ namespace Reforge.Tests;
 
 /// <summary>
 /// <c>projectReference</c> and <c>unusedProjectReference</c>: a section pays for every other
-/// section its compilation uses, however the reference reaches it, and more for a csproj
-/// reference it does not use.
+/// section its code names, however the reference reaches it, and more for a csproj reference its
+/// compilation does not use.
 /// </summary>
 [Collection("SampleSolution")]
 public class ProjectReferenceScoringTests
@@ -43,11 +43,12 @@ public class ProjectReferenceScoringTests
         var report = await ScoreSampleAsync();
         var charged = report.Groups.Values.SelectMany(g => g.Entries).Where(e => e.Rule == "projectReference").ToList();
 
-        // Web reaches Services only for types no constructor-dependency rule prices, so it pays the
-        // floor, at the csproj line that declares it. Web -> Core and Reporting -> Camp already pay
-        // crossSection* charges, and Camp -> Camp.Contracts stays inside one section.
+        // The service interfaces Web injects are declared in Core but implemented only in Services,
+        // so the crossSection* charges price Web -> Services; Web still names Core's own types, so
+        // it pays the floor for Core, at the csproj line that declares it. Reporting -> Camp already
+        // pays crossSection* charges, and Camp -> Camp.Contracts stays inside one section.
         var entry = Assert.Single(charged);
-        Assert.Equal(("Web", "Services", 5, 11), (entry.Group, entry.Symbol, entry.Points, entry.Line));
+        Assert.Equal(("Web", "Core", 5, 10), (entry.Group, entry.Symbol, entry.Points, entry.Line));
         Assert.EndsWith("SampleSolution.Web.csproj", entry.File);
     }
 
@@ -61,7 +62,7 @@ public class ProjectReferenceScoringTests
         Assert.Equal(direct.Total, transitive.Total);
         var top = transitive.Groups["Top"].Entries.Where(e => e.Rule == "projectReference").ToList();
         Assert.Equal(new[] { "Core", "Mid" }, top.Select(e => e.Symbol).OrderBy(s => s, StringComparer.Ordinal));
-        Assert.Contains(top, e => e.Detail == "Demo.Top -> Core (transitive)");
+        Assert.Contains(top, e => e.Detail == "Demo.Top -> Core (undeclared)");
     }
 
     [Fact]

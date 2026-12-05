@@ -83,6 +83,30 @@ public static class SurfaceScoreBaseline
     private static readonly string[] GodMethodRules = { "methodComplexity", "classSize" };
     private static readonly string[] ParamBagRules = { "publicInputWithHiddenState", "parameterBagInput", "inlineParameterObjectConstruction" };
 
+    /// <summary>
+    /// Written at the JSON root as <c>scoringVersion</c>. Raised when a rule changes what it
+    /// measures, so totals from two versions do not compare. A baseline without the key is version 1.
+    /// </summary>
+    public const int ScoringVersion = 2;
+
+    /// <summary>
+    /// Why a baseline's totals cannot be compared with this run's, or null when they can: it was
+    /// scored under another <see cref="ScoringVersion"/>.
+    /// </summary>
+    public static string? VersionMismatch(string baselineJsonPath)
+    {
+        int version = 1;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
+            if (doc.RootElement.TryGetProperty("scoringVersion", out var v) && v.TryGetInt32(out var parsed)) version = parsed;
+        }
+        catch (JsonException) { return null; }
+        if (version == ScoringVersion) return null;
+        return $"--baseline '{baselineJsonPath}' was scored under scoringVersion {version} and this reforge scores under " +
+               $"{ScoringVersion}, so its totals do not compare; rescore the baseline commit with this reforge version. No comparison made.";
+    }
+
     public static BaselineComparison Compare(ScoreReport now, string baselineJsonPath)
     {
         var json = File.ReadAllText(baselineJsonPath);

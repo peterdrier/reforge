@@ -111,12 +111,14 @@ public class SurfaceScoreTests
     [Fact]
     public async Task CrossSectionRepository_FiresAcrossAnAssemblyBoundary()
     {
-        // UserService (SampleSolution.Services) injects IUserRepository (SampleSolution.Core).
+        // OrderService (SampleSolution.Services) injects IOrderRepository (SampleSolution.Core, no
+        // implementation in the solution). UserService injects IUserRepository, also declared in Core
+        // but implemented only in Services, so it belongs to Services and crosses nothing.
         var report = await ScoreDefaultAsync();
 
         var crossRepo = report.Groups["Services"].Entries.Where(e => e.Rule == "crossSectionRepository").ToList();
-        Assert.NotEmpty(crossRepo);
-        Assert.Contains(crossRepo, e => e.Detail is not null && e.Detail.Contains("IUserRepository", StringComparison.Ordinal));
+        Assert.Contains(crossRepo, e => e.Detail is not null && e.Detail.Contains("IOrderRepository", StringComparison.Ordinal));
+        Assert.DoesNotContain(crossRepo, e => e.Detail is not null && e.Detail.Contains("IUserRepository", StringComparison.Ordinal));
     }
 
     // ---------------- Diagnostic ----------------
@@ -315,8 +317,9 @@ public class SurfaceScoreTests
         var report = await ScoreWithMultiplierAsync(2);
 
         // Partitioned by declaring file rather than by symbol name: most entries are keyed to a
-        // member, so the type that carries them is not what `Symbol` says.
-        var camp = report.Groups["Camp"].Entries.Where(e => !string.IsNullOrEmpty(e.File)).ToList();
+        // member, so the type that carries them is not what `Symbol` says. Section-level entries
+        // (a csproj line) declare nothing.
+        var camp = report.Groups["Camp"].Entries.Where(e => e.File.EndsWith(".cs", StringComparison.Ordinal)).ToList();
         var published = camp.Where(e => e.File.Contains("Camp.Contracts", StringComparison.Ordinal)).ToList();
         var inAssembly = camp.Where(e => !e.File.Contains("Camp.Contracts", StringComparison.Ordinal)).ToList();
         Assert.NotEmpty(published);

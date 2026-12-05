@@ -40,7 +40,7 @@ public sealed record CoverageIngest(
 /// <remarks>
 /// <para>Assembly names are the join key. Cobertura's <c>package name</c> is the assembly under
 /// Coverlet and ReportGenerator; dotCover's <c>Assembly Name</c> is the assembly by definition.
-/// A section's <c>.Contracts</c> satellite folds in exactly as it does for the score.</para>
+/// A satellite assembly folds into its home section exactly as it does for the score.</para>
 /// <para>Cobertura carries <c>line-rate</c> per package but no counts, so lines are counted from the
 /// <c>line</c> elements under each class: a line is covered when <c>hits &gt; 0</c>. That is what
 /// every Cobertura consumer does; the numbers agree with ReportGenerator's summary.</para>
