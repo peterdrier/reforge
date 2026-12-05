@@ -226,4 +226,45 @@ public class SnapshotBuildColumnsTests
         }
         finally { File.Delete(path); }
     }
+
+    /// <summary>
+    /// A comma-decimal culture must not leak into the CSV: "1,5" would split one cell into two
+    /// and shift every later column.
+    /// </summary>
+    [Theory]
+    [InlineData("de-DE")]
+    [InlineData("es-ES")]
+    public async Task CsvRows_UnderACommaDecimalCulture_UseInvariantDecimals(string culture)
+    {
+        var health = new BuildHealth(true, 0, 0, false) { ProjectsLoaded = 4, ProjectsTotal = 4 };
+        var (analyzed, _, _) = await SnapshotAnalyzer.AnalyzeAsync(_fixture.Solution, CancellationToken.None, health);
+        var record = analyzed with { AvgReach = 1.5, CoreSizePct = 0.25, AvgFanOut = 2.5, AvgCyclomatic = 3.5, AvgClassLoc = 1234.5, LocProd = 12345 };
+        var sections = (await SectionSnapshotAnalyzer.AnalyzeAsync(_fixture.Solution, null, CancellationToken.None, score: false, buildHealth: health))
+            .Select(r => r with { CognitiveAvg = 1.5, CyclomaticAvg = 2.5, LocProd = 12345 }).ToList();
+        var path = Path.Combine(Path.GetTempPath(), "reforge-culture-" + Guid.NewGuid().ToString("N") + ".csv");
+        var saved = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo(culture);
+            Assert.Equal(",", System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator);
+
+            Commands.SnapshotCommand.AppendCsv(record, path);
+            var header = Commands.SnapshotCommand.CsvHeader;
+            var cells = File.ReadAllLines(path)[1].Split(',');
+            Assert.Equal(header.Length, cells.Length);
+            Assert.Equal("1.500", cells[Array.IndexOf(header, "avg_reach")]);
+            Assert.Equal("1234.5", cells[Array.IndexOf(header, "avg_class_loc")]);
+            Assert.Equal("12345", cells[Array.IndexOf(header, "loc_prod")]);
+
+            var sectionHeader = SectionSnapshotAnalyzer.CsvHeader;
+            var line = SectionSnapshotAnalyzer.ToCsv(sections, header: false).Split('\n')[0].TrimEnd('\r').Split(',');
+            Assert.Equal(sectionHeader.Length, line.Length);
+            Assert.Equal("1.50", line[Array.IndexOf(sectionHeader, "cognitive_avg")]);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = saved;
+            File.Delete(path);
+        }
+    }
 }

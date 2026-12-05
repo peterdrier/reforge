@@ -5,7 +5,7 @@ What changed and why. Newest first.
 ## v0.35.0 - Scores need a clean build
 
 - **`snapshot` refuses an unclean build** (exit 2, causes on stderr, no row) like `surface-score`; `health` now does too. A project that failed to load or a listed project missing from the workspace counts as unclean, as compile errors already did, because a history row from an unrestored tree under-counts and looks better than it was. `--allow-degraded` writes the rows with `clean=false`.
-- **Snapshot rows carry the build**: `projects_loaded`, `projects_total`, `compile_errors`, `unresolved_refs` and `clean` (54 columns by assembly). The plain `snapshot --append` now also refuses a file with another header.
+- **Snapshot rows carry the build**: `projects_loaded`, `projects_total`, `compile_errors`, `unresolved_refs` and `clean` (54 columns by assembly). The plain `snapshot --append` now also refuses a file with another header, and writes its numbers in the invariant culture so a comma-decimal locale no longer splits cells.
 - **`scripts/history.ps1`** samples weekly then monthly in a separate worktree, restores and builds each commit, and logs any date it could not snapshot cleanly to a skipped file instead of writing a row.
 
 ## v0.34.0 - Top files per section
