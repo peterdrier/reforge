@@ -132,7 +132,7 @@ public static class HistoryCommand
                         output = result.Output,
                         skippedLog = result.SkippedLog,
                         html = html is null ? null : Path.GetFullPath(html)
-                    }, new JsonSerializerOptions { WriteIndented = true }));
+                    }, OutputFormatter.JsonOptions));
                 else
                     Console.WriteLine($"history: {result.Added} added, {result.Skipped} skipped, {result.Known} already recorded of {result.Sampled} sampled. " +
                                       $"{result.Output}{(html is null ? "" : $"  report: {Path.GetFullPath(html)}")}");
@@ -248,7 +248,7 @@ public static class HistoryCommand
             }),
             total = r.Culprits.Count,
             skipped = r.Skipped.Select(s => new { commit = s.Commit, date = s.Date, step = s.Step, reason = s.Reason })
-        }, new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine;
+        }, OutputFormatter.JsonOptions) + Environment.NewLine;
 
     private static string Signed(int d) => d > 0 ? $"+{d}" : d.ToString(CultureInfo.InvariantCulture);
 }
