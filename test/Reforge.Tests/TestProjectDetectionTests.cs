@@ -7,8 +7,9 @@ namespace Reforge.Tests;
 
 /// <summary>
 /// <see cref="SolutionClassifier.IsTestProject"/>: the project file's declaration and test framework
-/// packages, then whole test words in the name. Every pass that splits production from tests must
-/// agree with it, or a project is scored by one and counted as test mass by another.
+/// packages, then whole test words in the name or a test directory. Every pass that splits
+/// production from tests must agree with it, or a project is scored by one and counted as test
+/// mass by another.
 /// </summary>
 public sealed class TestProjectDetectionTests : IDisposable
 {
@@ -192,6 +193,47 @@ public sealed class TestProjectDetectionTests : IDisposable
         Assert.False(SolutionClassifier.IsTestProject(project));
     }
 
+    [Theory]
+    [InlineData("test/Fixtures/Foo/Foo.csproj")]
+    [InlineData("tests/Benchmarks/Bench/Bench.csproj")]
+    [InlineData("Tests/WebSites/TodoApp/TodoApp.csproj")]
+    [InlineData("src/Sub/test/Host/Host.csproj")]
+    [InlineData("../tests/Sut/Sut.csproj")]           // tests beside the solution's directory
+    public void UnderATestDirectory_IsTest(string relativePath) =>
+        Assert.True(SolutionClassifier.IsTestProject(InSolution("repo", relativePath)));
+
+    [Theory]
+    [InlineData("src/Foo/Foo.csproj")]
+    [InlineData("Foo/Foo.csproj")]
+    [InlineData("testing/Foo/Foo.csproj")]
+    [InlineData("contest/Foo/Foo.csproj")]
+    [InlineData("src/Foo.Tests.Shared/Foo.csproj")]   // only a whole directory name counts
+    public void NotUnderATestDirectory_IsNotTest(string relativePath) =>
+        Assert.False(SolutionClassifier.IsTestProject(InSolution("repo", relativePath)));
+
+    [Fact]
+    public void DeclaredFalse_UnderTests_IsProduction() =>
+        Assert.False(SolutionClassifier.IsTestProject(InSolution("repo", "tests/Tools/Gen/Gen.csproj",
+            Csproj("<PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup>"))));
+
+    [Fact]
+    public void ASolutionInsideATestDirectory_DoesNotMakeItsProjectsTests()
+    {
+        // test/SampleSolution/SampleSolution.slnx: the solution's own location is not read, only the
+        // path from it to each project.
+        Assert.False(SolutionClassifier.IsTestProject(
+            InSolution("repo/test/SampleSolution", "SampleSolution.Camp/SampleSolution.Camp.csproj")));
+    }
+
+    [Fact]
+    public void WithoutASolutionFile_TheDirectoryIsNotRead()
+    {
+        var project = _workspace.AddProject(ProjectInfo.Create(ProjectId.CreateNewId(), VersionStamp.Create(), "Fixture", "Fixture",
+            LanguageNames.CSharp, filePath: Path.Combine(_dir, "test", "Fixture", "Fixture.csproj")));
+        Assert.Null(project.Solution.FilePath);
+        Assert.False(SolutionClassifier.IsTestProject(project));
+    }
+
     [Fact]
     public async Task EveryPass_SplitsTheSameProjects()
     {
@@ -264,6 +306,26 @@ public sealed class TestProjectDetectionTests : IDisposable
         }
         return _workspace.AddProject(ProjectInfo.Create(ProjectId.CreateNewId(), VersionStamp.Create(), name, name,
             LanguageNames.CSharp, filePath: path));
+    }
+
+    /// <summary>
+    /// One project, named after its file, at <paramref name="relativePath"/> from a solution in
+    /// <paramref name="solutionDir"/> (both under the temp directory). Its project file is written
+    /// only when a body is given.
+    /// </summary>
+    private Project InSolution(string solutionDir, string relativePath, string? projectFile = null)
+    {
+        var root = Path.Combine(_dir, solutionDir);
+        var path = Path.GetFullPath(Path.Combine(root, relativePath));
+        if (projectFile is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, projectFile);
+        }
+        var name = Path.GetFileNameWithoutExtension(path);
+        var info = ProjectInfo.Create(ProjectId.CreateNewId(), VersionStamp.Create(), name, name, LanguageNames.CSharp, filePath: path);
+        return _workspace.AddSolution(SolutionInfo.Create(SolutionId.CreateNewId(), VersionStamp.Create(),
+            filePath: Path.Combine(root, "Repo.slnx"), projects: [info])).Projects.Single();
     }
 
     /// <summary>

@@ -85,6 +85,54 @@ public class TestMassTests
         Assert.Equal(1, report.TestsBySection["Camp"].Projects);
     }
 
+    // ---------------- Layered repos: what the test names decides ----------------
+
+    private const string Shared = "namespace Shop.Shared { public static class Guard { public static int NotNegative(int v) => v < 0 ? 0 : v; } }";
+    private const string Ordering = """
+        namespace Shop.Ordering
+        {
+            public class Order { public int Qty { get; private set; } public void Add(int n) => Qty += Shop.Shared.Guard.NotNegative(n); }
+            public class OrderService { public Order Place(int n) { var order = new Order(); order.Add(n); return order; } }
+        }
+        """;
+
+    private static Task<ScoreReport> ScoreLayered(string testName, string testSource) => AdhocProjects.ScoreAsync(
+        new AdhocProject("Shop.Shared", Shared, []),
+        new AdhocProject("Shop.Ordering", Ordering, ["Shop.Shared"]),
+        new AdhocProject(testName, testSource, ["Shop.Shared", "Shop.Ordering"]));
+
+    [Fact]
+    public async Task ANameThatNamesNoSection_IsAttributedToTheSectionItsSourceNamesMost()
+    {
+        var report = await ScoreLayered("Shop.Acceptance.Tests", """
+            namespace Shop.Acceptance.Tests
+            {
+                public class OrderTests
+                {
+                    public int PlacesAnOrder() => new Shop.Ordering.OrderService().Place(2).Qty;
+                    public int AddsToAnOrder() { var order = new Shop.Ordering.Order(); order.Add(3); return order.Qty; }
+                    public int GuardsNegatives() => Shop.Shared.Guard.NotNegative(-1);
+                }
+            }
+            """);
+
+        Assert.DoesNotContain("Shop.Acceptance.Tests", report.UnattributedTestProjects);
+        Assert.Equal(1, report.TestsBySection["Ordering"].Projects);
+        Assert.False(report.TestsBySection.ContainsKey("Shared"));
+    }
+
+    [Theory]
+    [InlineData("public int Both() => Shop.Shared.Guard.NotNegative(new Shop.Ordering.Order().Qty);")]  // Guard, NotNegative vs Order, Qty
+    [InlineData("public void Neither() { }")]
+    public async Task ATieOrNothingNamed_StaysUnattributed(string member)
+    {
+        var report = await ScoreLayered("Shop.Bridge.Tests",
+            $$"""namespace Shop.Bridge.Tests { public class BridgeTests { {{member}} } }""");
+
+        Assert.Contains("Shop.Bridge.Tests", report.UnattributedTestProjects);
+        Assert.Empty(report.TestsBySection);
+    }
+
     [Fact]
     public async Task TestMass_ScoresNothing()
     {

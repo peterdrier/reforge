@@ -40,8 +40,9 @@ public sealed record TestValue(int Score, TestMass Mass, double? MethodsPerClass
 /// <para>A test project's section comes from its <b>non-test project references</b>, never from its
 /// own name: <c>X.Tests</c> and <c>X.IntegrationTests</c> must land in the same place, and a test
 /// project named after nothing in particular still tests something. Where the references span
-/// several sections the project name breaks the tie, and where nothing breaks it the project is
-/// reported unattributed rather than folded into whichever section sorted first.</para>
+/// several sections the project name breaks the tie, then the section its own source names most;
+/// where nothing breaks it the project is reported unattributed rather than folded into whichever
+/// section sorted first.</para>
 /// </remarks>
 public static class TestMassAnalyzer
 {
@@ -87,7 +88,7 @@ public static class TestMassAnalyzer
             solutionFiles += projectFiles;
             solutionProjects++;
 
-            var section = Attribute(project, solution, sectionByAssembly);
+            var section = await AttributeAsync(group, solution, sectionByAssembly, ct);
             if (section is null)
             {
                 unattributed.Add(project.Name);
@@ -126,7 +127,7 @@ public static class TestMassAnalyzer
         {
             var project = group[0];
             if (!SolutionClassifier.IsTestProject(project)) continue;
-            if (Attribute(project, solution, sectionByAssembly) is not { } section) continue;
+            if (await AttributeAsync(group, solution, sectionByAssembly, ct) is not { } section) continue;
             if (!result.TryGetValue(section, out var files)) result[section] = files = new List<(string, string)>();
             foreach (var document in await HandwrittenDocumentsAsync(group, ct))
                 files.Add((document.FilePath!, (await document.GetTextAsync(ct)).ToString()));
@@ -259,10 +260,13 @@ public static class TestMassAnalyzer
     /// Several — a test project referencing three sections' assemblies — are broken by which
     /// candidate the project's own name names as a run of whole dotted segments, so
     /// <c>Humans.Shifts.IntegrationTests</c> referencing Shifts and Users resolves to Shifts. That
-    /// is the name used as a tie-break only, never as the attribution itself.
+    /// is the name used as a tie-break only, never as the attribution itself. A name that names none
+    /// falls to <see cref="MostNamedAsync"/>.
     /// </remarks>
-    private static string? Attribute(Project project, Solution solution, Dictionary<string, string> sectionByAssembly)
+    private static async Task<string?> AttributeAsync(
+        IReadOnlyList<Project> copies, Solution solution, Dictionary<string, string> sectionByAssembly, CancellationToken ct)
     {
+        var project = copies[0];
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var reference in project.ProjectReferences)
         {
@@ -278,7 +282,37 @@ public static class TestMassAnalyzer
             .Where(s => NamesSection(project.Name, s))
             .OrderByDescending(s => s.Length)
             .ToList();
-        return named.Count == 0 ? null : named[0];
+        return named.Count > 0 ? named[0] : await MostNamedAsync(copies, candidates, sectionByAssembly, ct);
+    }
+
+    /// <summary>
+    /// The candidate section whose types and members the test project's own source names most often,
+    /// or null when two lead with the same count or none is named at all. A layered repo's
+    /// <c>Ordering.Tests</c> references Domain, Application and Infrastructure alike; what it calls is
+    /// what it tests.
+    /// </summary>
+    private static async Task<string?> MostNamedAsync(IReadOnlyList<Project> copies, HashSet<string> candidates,
+        Dictionary<string, string> sectionByAssembly, CancellationToken ct)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var document in await HandwrittenDocumentsAsync(copies, ct))
+        {
+            if (await document.GetSyntaxRootAsync(ct) is not { } root
+                || await document.GetSemanticModelAsync(ct) is not { } model) continue;
+            foreach (var name in root.DescendantNodes().OfType<SimpleNameSyntax>())
+            {
+                if (name is IdentifierNameSyntax { IsVar: true }) continue;
+                var symbol = model.GetSymbolInfo(name, ct).Symbol;
+                if (symbol is null or INamespaceSymbol
+                    || symbol.ContainingAssembly?.Name is not { } assembly
+                    || !sectionByAssembly.TryGetValue(assembly, out var section)
+                    || !candidates.Contains(section)) continue;
+                counts[section] = counts.GetValueOrDefault(section) + 1;
+            }
+        }
+
+        var ranked = counts.OrderByDescending(kv => kv.Value).Take(2).ToList();
+        return ranked.Count > 0 && (ranked.Count == 1 || ranked[0].Value > ranked[1].Value) ? ranked[0].Key : null;
     }
 
     /// <summary>
