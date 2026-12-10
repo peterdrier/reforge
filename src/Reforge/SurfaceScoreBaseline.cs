@@ -4,10 +4,10 @@ namespace Reforge;
 
 /// <summary>
 /// Per-scope result of comparing a current score against a baseline. <see cref="Improvement"/>
-/// is the authoritative verdict: a change only counts as progress if it is a Pareto
-/// improvement — surface non-worse AND complexity non-worse, with at least one strictly
-/// better. A surface drop bought with a complexity rise is a <c>traded</c> verdict, not an
-/// improvement, no matter what the (informational) combined total does.
+/// is the authoritative verdict: a change counts as progress when neither axis is worse and one is
+/// better, or when it is one of the two bounded trades <see cref="SurfaceScoreBaseline"/> allows (a
+/// clean split, a coupling fix). Any other surface drop bought with a shape rise is <c>traded</c>,
+/// not an improvement, no matter what the (informational) combined total does.
 /// </summary>
 public sealed record ScopeDelta(
     string Scope,
@@ -55,7 +55,7 @@ public sealed record ConservationVerdict(
     IReadOnlyList<MethodEvidence> Methods);
 
 /// <summary>
-/// Computes the Pareto gate between a freshly-scored <see cref="ScoreReport"/> and a baseline
+/// Computes the two-axis gate between a freshly-scored <see cref="ScoreReport"/> and a baseline
 /// produced by an earlier <c>surface-score --format json</c> run. Designed to be run
 /// per-commit: feed the parent commit's JSON as the baseline so each commit gets its own
 /// verdict and the loop feels the counter-signal at the moment it makes a bad trade, rather
@@ -82,6 +82,26 @@ public static class SurfaceScoreBaseline
     private static readonly string[] DispatcherRules = { "actionDispatcher", "flagsControlFlow" };
     private static readonly string[] GodMethodRules = { "methodComplexity", "classSize" };
     private static readonly string[] ParamBagRules = { "publicInputWithHiddenState", "parameterBagInput", "inlineParameterObjectConstruction" };
+
+    // What a clean boundary publishes: the only surface a split may add and still be an improvement.
+    // A repository, a concrete service or a two-way dependency across the new seam is not on it.
+    private static readonly HashSet<string> SeamRules = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "exportedReadMethod", "exportedWriteMethod", "crossSectionReadInterface", "crossSectionFullService",
+        "projectReference", "publicDtoType", "dtoScalarProperty", "dtoCollectionProperty", "dtoNestedProperty",
+        "methodParameterOverflow"
+    };
+    private static readonly HashSet<string> DependencyRules = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "crossSectionReadInterface", "crossSectionFullService", "crossSectionConcreteService", "crossSectionRepository",
+        "duplicateDbSetOwner", "writeCapableInterfaceUsedReadOnly", "projectReference", "mutualSectionDependency",
+        "unusedProjectReference", "foldableSatellite"
+    };
+    // The shape a coupling fix may add: a new declaration and its own complexity. Never size, never a dispatcher.
+    private static readonly HashSet<string> AddedCodeRules = new(StringComparer.OrdinalIgnoreCase) { "methodCount", "methodComplexity" };
+
+    /// <summary>In a bounded trade the worse axis may rise by at most one part in this many of what the trade removes.</summary>
+    private const int TradeShare = 4;
 
     /// <summary>
     /// Written at the JSON root as <c>scoringVersion</c>. Raised when a rule changes what it
@@ -430,6 +450,10 @@ public static class SurfaceScoreBaseline
         {
             verdict = "improved"; improvement = true;
         }
+        else if (IsCleanSplit(b, now, dSurface, dShape) || IsCouplingFix(b, now, dSurface, dShape))
+        {
+            verdict = "improved"; improvement = true;
+        }
         else if (surfaceBetter && shapeWorse)
         {
             verdict = "traded"; improvement = false;
@@ -502,6 +526,46 @@ public static class SurfaceScoreBaseline
     }
 
     /// <summary>
+    /// Surface up, shape down, and the trade is a split along a clean seam: every surface rule that
+    /// rose is one a boundary publishes (<see cref="SeamRules"/>), and the surface added is at most a
+    /// quarter of the shape removed. Cutting a large section in two, or a dispatcher into the
+    /// operations it folded, lowers shape and has to publish something to do it.
+    /// </summary>
+    private static bool IsCleanSplit(BaselineScope b, BaselineScope now, int dSurface, int dShape)
+    {
+        if (!CanJudgeTrades(b) || dSurface <= 0 || dShape >= 0 || TradeShare * (long)dSurface > -(long)dShape) return false;
+        return Risen(b, now).All(r => SurfaceScoreRuleGroups.IsImplementationShape(r) || SeamRules.Contains(r));
+    }
+
+    /// <summary>
+    /// Surface down, shape up, and the trade is a coupling fix: dependency points fell, no dependency
+    /// rule rose except the read interface the fix moves to, and the shape added is new code only
+    /// (<see cref="AddedCodeRules"/>), at most a quarter of the dependency points removed. A rise in
+    /// <c>sectionSize</c>, <c>classSize</c> or a dispatcher rule is never part of one, so merging
+    /// sections past the free allowance cannot be an improvement however much surface it sheds.
+    /// </summary>
+    private static bool IsCouplingFix(BaselineScope b, BaselineScope now, int dSurface, int dShape)
+    {
+        if (!CanJudgeTrades(b) || dSurface >= 0 || dShape <= 0) return false;
+        int dependencyGain = SumRules(b.ByRule, DependencyRules) - SumRules(now.ByRule, DependencyRules);
+        if (dependencyGain <= 0 || TradeShare * (long)dShape > dependencyGain) return false;
+        foreach (var rule in Risen(b, now))
+        {
+            if (SurfaceScoreRuleGroups.IsImplementationShape(rule) ? !AddedCodeRules.Contains(rule)
+                : DependencyRules.Contains(rule) && !rule.Equals("crossSectionReadInterface", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>The rules that charge more now than in the baseline.</summary>
+    private static IEnumerable<string> Risen(BaselineScope b, BaselineScope now) =>
+        now.ByRule.Where(kv => kv.Value > b.ByRule.GetValueOrDefault(kv.Key)).Select(kv => kv.Key);
+
+    /// <summary>A baseline with no per-rule totals cannot show what a trade was made of, so it gets none.</summary>
+    private static bool CanJudgeTrades(BaselineScope b) => b.ByRule.Count > 0;
+
+    /// <summary>
     /// Builds the per-rule / per-symbol attribution for a regression: which implementation-shape
     /// rules rose, by how much, and which symbols carry them now. This is the "why" the report
     /// must surface — specific attribution, not just a net number.
@@ -533,7 +597,7 @@ public static class SurfaceScoreBaseline
         return (kind, " Drivers: " + string.Join("; ", parts) + ".");
     }
 
-    private static int SumRules(IReadOnlyDictionary<string, int> byRule, string[] rules)
+    private static int SumRules(IReadOnlyDictionary<string, int> byRule, IEnumerable<string> rules)
     {
         int sum = 0;
         foreach (var r in rules)

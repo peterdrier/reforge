@@ -42,7 +42,7 @@ public static class SurfaceScoreCommand
         };
         var baselineOption = new Option<string?>("--baseline")
         {
-            Description = "Path to a prior `surface-score --format json` output. Compares current surface and implementation-shape scores against it and applies a Pareto gate: a surface drop bought with a complexity rise is reported as a 'traded' verdict (not an improvement) plus a Suspicious Improvements section. Run per-commit (parent commit's JSON as baseline) to catch score-driven consolidation at the moment it happens."
+            Description = "Path to a prior `surface-score --format json` output. Compares current surface and implementation-shape scores against it and applies a two-axis gate: progress is neither axis worse and one better, a split whose new seam costs at most a quarter of the shape it removes, or a coupling fix that adds at most a quarter of the dependency points it removes in new code. Any other surface drop bought with a shape rise is reported as a 'traded' verdict (not an improvement) plus a Suspicious Improvements section. Run per-commit (parent commit's JSON as baseline) to catch score-driven consolidation at the moment it happens."
         };
         var maxBuildDiagnosticsOption = new Option<int>("--max-build-diagnostics")
         {

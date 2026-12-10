@@ -6,7 +6,7 @@ What changed and why. Newest first.
 
 - **New commands.** `reforge mcp` serves queries and scoring over MCP from a hot workspace. `reforge history` builds a score history on any platform (`--jobs`, `--html`, `--blame`). Eight transforms (`rename`, `narrow-visibility`, `prune-project-ref`, `remove-parameter`, `narrow-interface`, `extract-interface`, `inject`, `move-method`) print a diff and write only with `--apply`, once the result compiles.
 - **Scores change (`scoringVersion` 4), so re-score baselines.** Red-team loopholes are closed (hidden dependencies and selectors, writes behind helpers, casts, DbSet helpers, parameter bags and factories, no-op stubs). Core layers no longer fold as satellites, `test/` directories count as tests, multi-targeted projects count once, and NuGet warnings no longer make a build unclean.
-- **`--limit` is rejected where it was ignored** (it now follows a command that truncates), and the hot server applies file edits incrementally without crashing on a failed reload.
+- **`--baseline` approves two bounded trades**: a split whose new seam costs at most a quarter of the shape it removes, and a coupling fix that adds at most a quarter of the dependency points it removes in new code. A change that raises `sectionSize` is still never an improvement. `--limit` is rejected where it was ignored (it now follows a command that truncates), and the hot server applies file edits incrementally without crashing on a failed reload.
 
 ## v0.36.0 - Scores need a clean build
 
