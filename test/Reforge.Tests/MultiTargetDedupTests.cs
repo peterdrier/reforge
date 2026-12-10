@@ -213,6 +213,54 @@ public class MultiTargetDedupTests
     }
 
     [Fact]
+    public async Task FileDependencyGraph_PreservesTargetSpecificProductionFiles_WhileDedupingShared()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "reforge-mt-tfms-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dir, "Lib"));
+        try
+        {
+            var csproj = Path.Combine(dir, "Lib", "Lib.csproj");
+            var common = Path.Combine(dir, "Lib", "Common.cs");
+            var legacy = Path.Combine(dir, "Lib", "Legacy.cs");
+            var modern = Path.Combine(dir, "Lib", "Modern.cs");
+            File.WriteAllText(common, "namespace Lib; public class Common { }");
+            File.WriteAllText(legacy, "namespace Lib; public class Legacy { public Common? C; }");
+            File.WriteAllText(modern, "namespace Lib; public class Modern { public Common? C; }");
+
+            using var workspace = new AdhocWorkspace();
+            var id1 = ProjectId.CreateNewId("Lib(net472)");
+            var id2 = ProjectId.CreateNewId("Lib(net10.0)");
+            var refs = (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? "")
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Where(p => p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+                .Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+
+            static DocumentInfo Doc(ProjectId pid, string path) =>
+                DocumentInfo.Create(DocumentId.CreateNewId(pid), Path.GetFileName(path), filePath: path,
+                    loader: TextLoader.From(TextAndVersion.Create(Microsoft.CodeAnalysis.Text.SourceText.From(File.ReadAllText(path)), VersionStamp.Create(), path)));
+
+            var solution = workspace.AddSolution(SolutionInfo.Create(SolutionId.CreateNewId(), VersionStamp.Create(),
+                filePath: Path.Combine(dir, "Test.slnx"),
+                projects:
+                [
+                    ProjectInfo.Create(id1, VersionStamp.Create(), "Lib(net472)", "Lib", LanguageNames.CSharp, filePath: csproj,
+                        documents: [Doc(id1, common), Doc(id1, legacy)], metadataReferences: refs),
+                    ProjectInfo.Create(id2, VersionStamp.Create(), "Lib(net10.0)", "Lib", LanguageNames.CSharp, filePath: csproj,
+                        documents: [Doc(id2, common), Doc(id2, modern)], metadataReferences: refs)
+                ]));
+
+            var graph = await FileDependencyGraph.BuildAsync(solution, CancellationToken.None);
+
+            Assert.Equal(new[] { "Lib/Common.cs", "Lib/Legacy.cs", "Lib/Modern.cs" }, graph.Files.Order(StringComparer.Ordinal));
+            Assert.Equal(3, graph.ClassCount);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
     public async Task Snapshot_RecordsWhatTheSingleTargetedSolutionDoes()
     {
         var health = new BuildHealth(false, 0, 0, false);

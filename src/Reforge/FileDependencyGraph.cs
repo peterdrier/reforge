@@ -72,6 +72,7 @@ public sealed class FileDependencyGraph
         // Pass 1 — collect all prod files, assign indices, and for each source-declared
         // symbol record which file its primary declaration lives in.
         var fileIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seenTestFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new List<string>();
         var assemblies = new List<string>();
         var loc = new List<int>();
@@ -84,7 +85,9 @@ public sealed class FileDependencyGraph
         // Track (project, tree, model) tuples for pass 2 reference scan.
         var prodTrees = new List<(Project Project, SyntaxTree Tree, SemanticModel Model)>();
 
-        foreach (var project in SolutionWalker.DistinctProjects(solution))
+        // Walk every project copy so target-specific files from multi-targeted projects are
+        // preserved; shared files deduplicate by normalized path in both branches.
+        foreach (var project in solution.Projects)
         {
             if (ct.IsCancellationRequested) break;
 
@@ -98,20 +101,21 @@ public sealed class FileDependencyGraph
                 var path = tree.FilePath ?? "";
                 if (IsExcludedPath(path)) continue;
 
-                var relativeLines = CountNonBlankLines(await tree.GetTextAsync(ct));
+                var normalized = LocationHelper.NormalizePath(path, solutionDir);
 
                 if (isTest)
                 {
-                    totalTestLoc += relativeLines;
+                    if (!seenTestFiles.Add(normalized)) continue;
+                    totalTestLoc += CountNonBlankLines(await tree.GetTextAsync(ct));
                     testFileCount++;
                     continue;
                 }
 
-                var normalized = LocationHelper.NormalizePath(path, solutionDir);
-
-                // Multi-project solutions compile the same file twice when projects
-                // reference each other; only register once.
+                // Multi-project / multi-target solutions compile the same file more than once;
+                // only register it once.
                 if (fileIndex.ContainsKey(normalized)) continue;
+
+                var relativeLines = CountNonBlankLines(await tree.GetTextAsync(ct));
 
                 int idx = files.Count;
                 fileIndex[normalized] = idx;
