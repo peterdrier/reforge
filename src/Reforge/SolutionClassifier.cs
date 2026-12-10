@@ -40,6 +40,9 @@ public static class SolutionClassifier
     /// <c>Specs</c> as a whole PascalCase word or a whole dotted segment. <c>Contest</c>,
     /// <c>Latest</c>, <c>Attestation</c> and <c>Specification</c> are not test words, and nor is
     /// <c>Testing</c>: a shipped <c>Foo.Testing</c> package is product code.</item>
+    /// <item>Or a <c>test</c> or <c>tests</c> directory on the project's path relative to the solution
+    /// directory: fixture hosts and benchmarks live there. Relative, so a solution that itself sits
+    /// under <c>test/</c> does not make its own projects tests.</item>
     /// </list>
     /// <para>The project file rather than the metadata references, because an ad-hoc workspace's
     /// references are whatever its builder handed it (in a test host, the host's own xunit and
@@ -50,7 +53,19 @@ public static class SolutionClassifier
     {
         var (declared, frameworkPackage) = ProjectFileEvidence(project.FilePath);
         if (declared == true || frameworkPackage) return true;
-        return declared is null && TestWord.IsMatch(project.Name);
+        return declared is null && (TestWord.IsMatch(project.Name) || UnderTestDirectory(project));
+    }
+
+    /// <summary>Whether a directory between the solution's and the project file's is named <c>test</c> or <c>tests</c>.</summary>
+    private static bool UnderTestDirectory(Project project)
+    {
+        if (Path.GetDirectoryName(project.Solution.FilePath) is not { Length: > 0 } solutionDir
+            || Path.GetDirectoryName(project.FilePath) is not { Length: > 0 } projectDir) return false;
+        var relative = Path.GetRelativePath(solutionDir, projectDir);
+        // Another drive has no relative path; the absolute one would be read whole.
+        return !Path.IsPathRooted(relative) && relative
+            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .Any(s => s.Equals("test", StringComparison.OrdinalIgnoreCase) || s.Equals("tests", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
