@@ -21,11 +21,12 @@ public sealed record CommandOptions(
 /// <param name="Name">The command name as typed on the CLI.</param>
 /// <param name="RelayEligible">
 /// Whether <c>Program</c> may forward this command to a running server, and equivalently whether
-/// the server (and the MCP server) registers it. Ineligible commands are the six that cannot
+/// the server (and the MCP server) registers it. Ineligible commands are the ones that cannot
 /// meaningfully run inside a server process: <c>serve</c> and <c>mcp</c> would nest a server,
 /// <c>stop</c> would kill the one being used, <c>install</c> and <c>request</c> write outside the
-/// repo, and <c>skill</c> just prints a document. Registering an ineligible command on the server
-/// is not merely useless — the client never relays it, so the registration is unreachable.
+/// repo, <c>skill</c> just prints a document, and <c>history</c> builds other commits rather than
+/// the loaded workspace. Registering an ineligible command on the server is not merely useless —
+/// the client never relays it, so the registration is unreachable.
 /// </param>
 /// <param name="Category">The <c>reforge skill</c> heading this command is listed under.</param>
 public sealed record CommandSpec(string Name, bool RelayEligible, string Category);
@@ -88,6 +89,9 @@ public static class CommandRegistry
         new("surface-score", RelayEligible: true, Audits),
         new("section-shape", RelayEligible: true, Audits),
         new("misplaced", RelayEligible: true, Audits),
+
+        // History — builds other commits in worktrees and runs child processes; never relayed
+        new("history", RelayEligible: false, Health),
 
         new("skill", RelayEligible: false, Setup),
         new("install", RelayEligible: false, Setup),
@@ -232,6 +236,8 @@ public static class CommandRegistry
         "surface-score" => SurfaceScoreCommand.Create(o.Solution, o.Format),
         "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format),
         "misplaced" => WithLimit(MisplacedCommand.Create(o.Solution, o.Format, o.Limit), o),
+
+        "history" => HistoryCommand.Create(o.Solution, o.Format, o.Limit),
 
         "skill" => SkillCommand.Create(),
         "install" => InstallCommand.Create(),

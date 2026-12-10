@@ -108,9 +108,9 @@ public static class BuildInspector
     }
 
     /// <summary>
-    /// Load failures recorded when this solution was opened, and how many of the C# projects its
-    /// solution file lists are in the workspace. Failures recorded for a different open in this
-    /// process are not this solution's and are ignored.
+    /// Load failures recorded when this solution was opened (see <see cref="IsLoadFailure"/>), and how
+    /// many of the C# projects its solution file lists are in the workspace. Failures recorded for a
+    /// different open in this process are not this solution's and are ignored.
     /// </summary>
     internal static (int Failures, IReadOnlyList<string> Messages, int Loaded, int Total) InspectLoad(Solution solution)
     {
@@ -128,10 +128,41 @@ public static class BuildInspector
             ? (inWorkspace.Count, inWorkspace.Count)
             : (listed.Count(inWorkspace.Contains), listed.Count);
 
-        return ours
-            ? (WorkspaceHelper.LoadFailures, WorkspaceHelper.LoadFailureMessages.ToList(), loaded, total)
-            : (0, Array.Empty<string>(), loaded, total);
+        if (!ours) return (0, Array.Empty<string>(), loaded, total);
+        var failures = WorkspaceHelper.FailureMessages.Where(m => IsLoadFailure(m, inWorkspace)).ToList();
+        return (failures.Count, failures, loaded, total);
     }
+
+    /// <summary>
+    /// Whether a failure-kind workspace diagnostic means a C# project did not load. MSBuildWorkspace
+    /// reports every MSBuild log item at that kind, warnings included, so the message decides. Not a
+    /// failure: one about a non-C# project file (<c>.dcproj</c>, <c>.sqlproj</c>; reforge loads C#
+    /// only), or a known NuGet or package warning about a C# project that is in the workspace
+    /// (<paramref name="loadedProjects"/>, full paths). Anything else counts, so an unrecognised
+    /// message still degrades the build.
+    /// </summary>
+    internal static bool IsLoadFailure(string message, IReadOnlySet<string> loadedProjects)
+    {
+        var named = NamedProjectFile.Match(message);
+        if (!named.Success) return true;
+        var path = named.Groups["path"].Value;
+        if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)) return false;
+        return !(NonFatalWarning.IsMatch(message) && loadedProjects.Contains(Path.GetFullPath(path)));
+    }
+
+    /// <summary>The project file a workspace message is about: its first quoted path ending in <c>proj</c>.</summary>
+    private static readonly Regex NamedProjectFile = new(@"'(?<path>[^'\r\n]+?\.\w*proj)'", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// MSBuild warnings the workspace reports as failures: NuGet audit (NU1901–NU1904), a package
+    /// restored for another framework (NU1701), and a package that does not support the target
+    /// framework (<c>SuppressTfmSupportBuildWarnings</c>).
+    /// </summary>
+    private static readonly Regex NonFatalWarning = new(
+        @"has a known (?:low|moderate|high|critical) severity vulnerability" +
+        @"|was restored using '[^']*' instead of the project target framework" +
+        @"|doesn't support \S+ and has not been tested with it",
+        RegexOptions.CultureInvariant);
 
     private static readonly Regex SlnProjectLine =
         new(@"^Project\(""\{[^}]+\}""\)\s*=\s*""[^""]*""\s*,\s*""(?<path>[^""]+)""", RegexOptions.Multiline);
@@ -263,8 +294,10 @@ public static class BuildInspector
 
     /// <summary>
     /// Best-effort: true when at least one project path is inspectable and none show
-    /// build artifacts (any <c>*.cs</c> under a sibling <c>obj/</c>). Unknown/unreadable
-    /// paths contribute nothing. All-unknown returns false (can't tell).
+    /// restore or build artifacts (<c>project.assets.json</c> or any <c>*.cs</c>) in its
+    /// intermediate directory: a sibling <c>obj/</c>, or under <c>UseArtifactsOutput</c>
+    /// <c>artifacts/obj/&lt;ProjectName&gt;/</c> in the project's directory or any above it.
+    /// Unknown/unreadable paths contribute nothing. All-unknown returns false (can't tell).
     /// </summary>
     internal static bool AppearsUnbuilt(IEnumerable<string?> projectFilePaths)
     {
@@ -274,13 +307,12 @@ public static class BuildInspector
             if (string.IsNullOrEmpty(path)) continue;
             var dir = Path.GetDirectoryName(path);
             if (dir is null) continue;
-            var objDir = Path.Combine(dir, "obj");
 
             bool looksBuilt;
             try
             {
-                looksBuilt = Directory.Exists(objDir)
-                    && Directory.EnumerateFiles(objDir, "*.cs", SearchOption.AllDirectories).Any();
+                looksBuilt = HasBuildOutput(Path.Combine(dir, "obj"))
+                    || ArtifactsObjDirectories(dir, Path.GetFileNameWithoutExtension(path)).Any(HasBuildOutput);
             }
             catch
             {
@@ -291,6 +323,18 @@ public static class BuildInspector
             if (looksBuilt) return false; // at least one project built -> not "unbuilt"
         }
         return anyInspectable; // saw projects, none built -> appears unbuilt
+    }
+
+    private static bool HasBuildOutput(string objDir) =>
+        Directory.Exists(objDir)
+        && (File.Exists(Path.Combine(objDir, "project.assets.json"))
+            || Directory.EnumerateFiles(objDir, "*.cs", SearchOption.AllDirectories).Any());
+
+    /// <summary><c>artifacts/obj/&lt;projectName&gt;</c> in <paramref name="projectDir"/> and each directory above it.</summary>
+    private static IEnumerable<string> ArtifactsObjDirectories(string projectDir, string projectName)
+    {
+        for (var dir = new DirectoryInfo(projectDir); dir is not null; dir = dir.Parent)
+            yield return Path.Combine(dir.FullName, "artifacts", "obj", projectName);
     }
 
     /// <summary>Human/agent-facing one-line description of a degraded build. Pure; no I/O.</summary>
