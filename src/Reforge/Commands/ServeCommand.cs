@@ -235,6 +235,7 @@ public static class ServeCommand
         ChannelReader<string> changes, string solutionFilePath, TextWriter log, CancellationToken ct)
     {
         var batch = new HashSet<string>(StringComparer.Ordinal);
+        var fullReloadPending = false;
         try
         {
             while (await changes.WaitToReadAsync(ct))
@@ -245,10 +246,14 @@ public static class ServeCommand
 
                 try
                 {
-                    await ApplyChangesAsync(batch, solutionFilePath, log, ct);
+                    await ApplyChangesAsync(batch, solutionFilePath, forceFullReload: fullReloadPending, log, ct);
+                    fullReloadPending = false;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
+                    // Remember that the solution missed a batch so a later single-file edit cannot
+                    // apply incrementally on top of stale project state.
+                    fullReloadPending = true;
                     log.WriteLine($"Reload failed: {ex.Message}");
                 }
                 batch.Clear();
@@ -269,24 +274,33 @@ public static class ServeCommand
     }
 
     private static async Task ApplyChangesAsync(
-        IReadOnlyCollection<string> paths, string solutionFilePath, TextWriter log, CancellationToken ct)
+        IReadOnlyCollection<string> paths, string solutionFilePath, bool forceFullReload, TextWriter log, CancellationToken ct)
     {
         var current = WorkspaceHelper.HotSolution;
         if (current is null) return;
 
         var sw = Stopwatch.StartNew();
-        var result = await IncrementalWorkspaceUpdater.ApplyAsync(current, paths, ct);
-        if (result.Solution is not null)
+        string fullReloadReason;
+        if (forceFullReload)
         {
-            if (result.FilesApplied == 0) return;
+            fullReloadReason = "previous reload failed";
+        }
+        else
+        {
+            var result = await IncrementalWorkspaceUpdater.ApplyAsync(current, paths, ct);
+            if (result.Solution is not null)
+            {
+                if (result.FilesApplied == 0) return;
 
-            // Immutable snapshot swap: a query already running keeps the Solution it started with.
-            WorkspaceHelper.HotSolution = result.Solution;
-            log.WriteLine($"Workspace incrementally updated ({result.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
-            return;
+                // Immutable snapshot swap: a query already running keeps the Solution it started with.
+                WorkspaceHelper.HotSolution = result.Solution;
+                log.WriteLine($"Workspace incrementally updated ({result.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
+                return;
+            }
+            fullReloadReason = result.FullReloadReason ?? "incremental update declined";
         }
 
-        log.WriteLine($"File changes need a full reload ({result.FullReloadReason}); reloading workspace...");
+        log.WriteLine($"File changes need a full reload ({fullReloadReason}); reloading workspace...");
         var workspace = MSBuildWorkspace.Create();
         workspace.RegisterWorkspaceFailedHandler(_ =>
         {

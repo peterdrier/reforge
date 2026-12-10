@@ -222,6 +222,8 @@ public sealed class IncrementalWorkspaceUpdaterTests : IDisposable
     [Theory]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <Compile Remove=\"Legacy/**\" />\n  </ItemGroup>\n</Project>")]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n  </PropertyGroup>\n</Project>")]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <BaseOutputPath>out/</BaseOutputPath>\n  </PropertyGroup>\n</Project>")]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <BaseIntermediateOutputPath>tmp/</BaseIntermediateOutputPath>\n  </PropertyGroup>\n</Project>")]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <Import Project=\"custom.targets\" />\n</Project>")]
     [InlineData("<Project ToolsVersion=\"15.0\">\n</Project>")]
     public async Task NewFile_InAProjectThatMayNotUseTheDefaultGlob_NeedsAFullReload(string csproj)

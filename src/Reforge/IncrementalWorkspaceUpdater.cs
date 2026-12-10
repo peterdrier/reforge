@@ -44,7 +44,7 @@ internal static class IncrementalWorkspaceUpdater
     /// SDK's default glob picks up. Deliberately broad: a false positive costs one full reload.
     /// </summary>
     private static readonly Regex GlobOverride = new(
-        @"<Compile[\s>/]|<Import[\s>]|EnableDefault(Compile)?Items|DefaultItemExcludes|DefaultExcludesInProjectFolder",
+        @"<Compile[\s>/]|<Import[\s>]|EnableDefault(Compile)?Items|DefaultItemExcludes|DefaultExcludesInProjectFolder|BaseOutputPath|BaseIntermediateOutputPath|OutputPath|IntermediateOutputPath|ArtifactsPath|UseArtifactsOutput",
         RegexOptions.CultureInvariant);
 
     internal static bool IsBuildInput(string path)
