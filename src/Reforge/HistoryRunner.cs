@@ -258,12 +258,12 @@ internal static class HistoryRunner
         {
             run = FindOnPath("nuget") is { } nuget
                 ? await log.RunAsync(nuget, ["restore", RestoreSolution(sln), "-NonInteractive"], tree, ct)
-                : await log.RunAsync(msbuild!, [sln, "-t:restore", "-p:RestorePackagesConfig=true", "-nologo", "-v:m", "-nodeReuse:false"], tree, ct);
+                : await log.RunAsync(msbuild!, [sln, "-t:restore", "-p:RestorePackagesConfig=true", $"-p:Configuration={o.Configuration}", "-nologo", "-v:m", "-nodeReuse:false"], tree, ct);
             if (run.Exit != 0) return new StepFailure("restore", run.Exit, Reason(run));
         }
         run = legacy
-            ? await log.RunAsync(msbuild!, [sln, "-t:restore", "-nologo", "-v:m", "-nodeReuse:false"], tree, ct)
-            : await log.RunAsync(Dotnet, ["restore", sln, "-v", "q", "-nodeReuse:false"], tree, ct);
+            ? await log.RunAsync(msbuild!, [sln, "-t:restore", $"-p:Configuration={o.Configuration}", "-nologo", "-v:m", "-nodeReuse:false"], tree, ct)
+            : await log.RunAsync(Dotnet, ["restore", sln, $"-p:Configuration={o.Configuration}", "-v", "q", "-nodeReuse:false"], tree, ct);
         if (run.Exit != 0) return new StepFailure("restore", run.Exit, Reason(run));
 
         // Generated code (XAML, resources, source generators) only exists after a build.
@@ -356,6 +356,9 @@ internal static class HistoryRunner
         var headSha = await Git.RevParseAsync(o.Repo, headRef, ct);
         var range = await Git.FirstParentLogAsync(o.Repo, headSha, baseSha, ct);
         if (range.Count == 0) throw new InvalidOperationException($"{baseRef}..{headRef} has no first-parent commits.");
+        var oldestFirstParent = await Git.TryRevParseAsync(o.Repo, range[^1].Sha + "^1", ct);
+        if (!string.Equals(oldestFirstParent, baseSha, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"'{baseRef}' ({baseSha[..10]}) is not on the first-parent chain of '{headRef}' ({headSha[..10]}).");
         var chain = new List<GitCommit> { (await Git.FirstParentLogAsync(o.Repo, baseSha, null, ct, limit: 1))[0] };
         chain.AddRange(Enumerable.Reverse(range));
 
@@ -526,8 +529,14 @@ internal static class Git
 
     public static async Task<string> RevParseAsync(string repo, string rev, CancellationToken ct)
     {
+        var sha = await TryRevParseAsync(repo, rev, ct);
+        return sha ?? throw new InvalidOperationException($"'{rev}' is not a commit in {repo}.");
+    }
+
+    public static async Task<string?> TryRevParseAsync(string repo, string rev, CancellationToken ct)
+    {
         var run = await HistoryRunner.RunProcessAsync("git", ["rev-parse", "--verify", "--quiet", rev + "^{commit}"], repo, ct);
-        return run.Exit == 0 ? run.Stdout.Trim() : throw new InvalidOperationException($"'{rev}' is not a commit in {repo}.");
+        return run.Exit == 0 ? run.Stdout.Trim() : null;
     }
 
     public static async Task<string> TopLevelAsync(string dir, CancellationToken ct) =>

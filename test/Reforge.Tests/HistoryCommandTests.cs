@@ -532,6 +532,21 @@ public sealed class HistoryEndToEndTests : IDisposable
         Assert.Equal((true, true), HistoryRunner.InspectSolutionLegacy(mixedSln, dir));
     }
 
+    [Fact]
+    public async Task Blame_RejectsBaseOutsideFirstParentChain()
+    {
+        Git("checkout", "-q", "-b", "side", _commits[0]);
+        Write("App/Side.cs", "namespace App; public class Side { }");
+        Commit("2026-01-10", "Diverged branch commit");
+        var sideSha = _commits[^1];
+        Git("checkout", "-q", "main");
+
+        var options = new HistoryOptions { Repo = Repo, Solution = "App.slnx", Jobs = 1 };
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            HistoryRunner.BlameAsync(options, sideSha, _commits[2], bisect: false, new StringWriter(), CancellationToken.None));
+        Assert.Contains("first-parent chain", ex.Message);
+    }
+
     private void Write(string relative, string text) => File.WriteAllText(Path.Combine(Repo, relative), text);
 
     private void Commit(string day, string message)
