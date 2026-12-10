@@ -75,7 +75,7 @@ internal static class SurfaceScoreMarkdownFormatter
         var lowConfidence = baseline.BuildStateMismatch ? " — **LOW CONFIDENCE** (build-state mismatch; see Diagnostics)" : "";
         sb.AppendLine($"## Baseline comparison (`{Path.GetFileName(baseline.BaselinePath)}`)");
         sb.AppendLine();
-        sb.AppendLine($"- **Verdict**: `{s.Verdict}` — **improvement: {s.Improvement}** (Pareto: surface non-worse AND complexity non-worse){lowConfidence}");
+        sb.AppendLine($"- **Verdict**: `{s.Verdict}` — **improvement: {s.Improvement}** (neither axis worse, or a bounded split or coupling-fix trade){lowConfidence}");
         sb.AppendLine($"- **Surface**: {s.BaseSurface} → {s.NowSurface} ({s.SurfaceDelta:+0;-0;0})");
         sb.AppendLine($"- **Implementation shape**: {s.BaseShape} → {s.NowShape} ({s.ShapeDelta:+0;-0;0})");
         sb.AppendLine();

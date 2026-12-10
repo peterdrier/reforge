@@ -252,7 +252,7 @@ public sealed record ScoreDiagnostic(string Level, string Code, string Message);
 
 /// <summary>
 /// A scope where a baseline comparison shows surface dropping while complexity rises past
-/// the gate — i.e. the change looks like progress on the surface axis but is not a Pareto
+/// the gate — i.e. the change looks like progress on the surface axis but is not an
 /// improvement. <see cref="Improvement"/> is the authoritative verdict the loop should read.
 /// </summary>
 public sealed record SuspiciousImprovement(
