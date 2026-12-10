@@ -13,20 +13,22 @@ public sealed record CommandOptions(
     Option<int?> Limit);
 
 /// <summary>
-/// One command's identity: the name it is invoked by, and whether it may be relayed to a hot
-/// server. Deliberately holds <b>no</b> <c>System.CommandLine</c> types — see the class remarks on
-/// <see cref="CommandRegistry"/> for why that matters.
+/// One command's identity: the name it is invoked by, whether it may be relayed to a hot server,
+/// and the heading the skill doc lists it under. Deliberately holds <b>no</b>
+/// <c>System.CommandLine</c> types — see the class remarks on <see cref="CommandRegistry"/> for
+/// why that matters.
 /// </summary>
 /// <param name="Name">The command name as typed on the CLI.</param>
 /// <param name="RelayEligible">
 /// Whether <c>Program</c> may forward this command to a running server, and equivalently whether
-/// the server registers it. Ineligible commands are the five that cannot meaningfully run inside
-/// the server process: <c>serve</c> would nest a server, <c>stop</c> would kill the one being
-/// used, <c>install</c> and <c>request</c> write outside the repo, and <c>skill</c> just prints a
-/// static document. Registering an ineligible command on the server is not merely useless — the
-/// client never relays it, so the registration is unreachable.
+/// the server (and the MCP server) registers it. Ineligible commands are the six that cannot
+/// meaningfully run inside a server process: <c>serve</c> and <c>mcp</c> would nest a server,
+/// <c>stop</c> would kill the one being used, <c>install</c> and <c>request</c> write outside the
+/// repo, and <c>skill</c> just prints a document. Registering an ineligible command on the server
+/// is not merely useless — the client never relays it, so the registration is unreachable.
 /// </param>
-public sealed record CommandSpec(string Name, bool RelayEligible);
+/// <param name="Category">The <c>reforge skill</c> heading this command is listed under.</param>
+public sealed record CommandSpec(string Name, bool RelayEligible, string Category);
 
 /// <summary>
 /// The single list of commands reforge offers. <c>Program</c> (cold path) and
@@ -58,48 +60,50 @@ public static class CommandRegistry
     /// </summary>
     public static readonly IReadOnlyList<CommandSpec> Specs =
     [
-        // Phase 1 — semantic queries
-        new("references", RelayEligible: true),
-        new("callers", RelayEligible: true),
-        new("implementations", RelayEligible: true),
-        new("members", RelayEligible: true),
-        new("dependencies", RelayEligible: true),
-        new("injected", RelayEligible: true),
-        new("inheritors", RelayEligible: true),
-        new("call-chain", RelayEligible: true),
-        new("usages", RelayEligible: true),
-        new("parameters", RelayEligible: true),
+        new("references", RelayEligible: true, Queries),
+        new("callers", RelayEligible: true, Queries),
+        new("implementations", RelayEligible: true, Queries),
+        new("members", RelayEligible: true, Queries),
+        new("dependencies", RelayEligible: true, Queries),
+        new("injected", RelayEligible: true, Queries),
+        new("inheritors", RelayEligible: true, Queries),
+        new("call-chain", RelayEligible: true, Queries),
+        new("usages", RelayEligible: true, Queries),
+        new("parameters", RelayEligible: true, Queries),
 
-        // Service ownership analysis
-        new("dbset-usage", RelayEligible: true),
-        new("ownership-violations", RelayEligible: true),
-        new("service-map", RelayEligible: true),
+        new("dbset-usage", RelayEligible: true, Ownership),
+        new("ownership-violations", RelayEligible: true, Ownership),
+        new("service-map", RelayEligible: true, Ownership),
 
-        // Code health analysis
-        new("health", RelayEligible: true),
-        new("snapshot", RelayEligible: true),
-        new("cycles", RelayEligible: true),
+        new("health", RelayEligible: true, Health),
+        new("snapshot", RelayEligible: true, Health),
+        new("cycles", RelayEligible: true, Health),
 
-        // Audit commands
-        new("audit-auth", RelayEligible: true),
-        new("audit-cache", RelayEligible: true),
-        new("audit-immutable", RelayEligible: true),
-        new("audit-ef", RelayEligible: true),
-        new("audit-surface", RelayEligible: true),
-        new("audit-downstream", RelayEligible: true),
-        new("surface-score", RelayEligible: true),
-        new("section-shape", RelayEligible: true),
-        new("misplaced", RelayEligible: true),
+        new("audit-auth", RelayEligible: true, Audits),
+        new("audit-cache", RelayEligible: true, Audits),
+        new("audit-immutable", RelayEligible: true, Audits),
+        new("audit-ef", RelayEligible: true, Audits),
+        new("audit-surface", RelayEligible: true, Audits),
+        new("audit-downstream", RelayEligible: true, Audits),
+        new("surface-score", RelayEligible: true, Audits),
+        new("section-shape", RelayEligible: true, Audits),
+        new("misplaced", RelayEligible: true, Audits),
 
-        // Help & setup — never relayed (see CommandSpec.RelayEligible)
-        new("skill", RelayEligible: false),
-        new("install", RelayEligible: false),
-        new("request", RelayEligible: false),
+        new("skill", RelayEligible: false, Setup),
+        new("install", RelayEligible: false, Setup),
+        new("request", RelayEligible: false, Setup),
 
-        // Server lifecycle — never relayed
-        new("serve", RelayEligible: false),
-        new("stop", RelayEligible: false)
+        new("serve", RelayEligible: false, Servers),
+        new("stop", RelayEligible: false, Servers),
+        new("mcp", RelayEligible: false, Servers)
     ];
+
+    private const string Queries = "Semantic queries";
+    private const string Ownership = "Service ownership analysis";
+    private const string Health = "Code health";
+    private const string Audits = "Audits and scoring";
+    private const string Setup = "Help and setup";
+    private const string Servers = "Hot server and MCP";
 
     /// <summary>
     /// Whether <paramref name="arg"/> names a command the client may forward to a running server.
@@ -180,7 +184,7 @@ public static class CommandRegistry
 
     /// <summary>
     /// Builds the commands a host should register. <paramref name="relayEligibleOnly"/> is set by
-    /// the server, which must not offer the five commands the client never relays to it.
+    /// the servers, which must not offer the commands the client never relays to them.
     /// </summary>
     public static IEnumerable<Command> CreateAll(CommandOptions options, bool relayEligibleOnly = false)
     {
@@ -234,6 +238,7 @@ public static class CommandRegistry
 
         "serve" => ServeCommand.Create(o.Solution),
         "stop" => StopCommand.Create(o.Solution),
+        "mcp" => McpCommand.Create(o.Solution),
 
         _ => throw new InvalidOperationException(
             $"Command '{name}' is listed in CommandRegistry.Specs but has no factory in CommandRegistry.Create.")
