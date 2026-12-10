@@ -81,4 +81,37 @@ public class AntiGamingRegressionTests
         Assert.Equal(4, report.Surface.ExportedReadMethods);
         Assert.Equal(2, report.Surface.ExportedWriteMethods);
     }
+
+    [Fact]
+    public async Task GuardShapedMethod_ThatMutatesAParameter_RemainsAWrite()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            using System.Collections.Generic;
+            namespace App.Core;
+            public class QueueValidator
+            {
+                public void EnsureNonEmpty(string name)
+                {
+                    if (string.IsNullOrWhiteSpace(name))
+                        throw new ArgumentException("required", nameof(name));
+                }
+
+                public void ConsumeAndCheck(Queue<int> q)
+                {
+                    var item = q.Dequeue();
+                    if (item < 0)
+                        throw new InvalidOperationException();
+                }
+            }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Equal(1, report.Surface.ExportedReadMethods);
+        Assert.Equal(1, report.Surface.ExportedWriteMethods);
+    }
 }

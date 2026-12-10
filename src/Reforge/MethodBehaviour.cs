@@ -411,9 +411,25 @@ public static class MethodBehaviourAnalyzer
             ? block.Statements.All(GuardStatement) && block.Statements.Any(st => st is not (LocalDeclarationStatementSyntax or ReturnStatementSyntax))
             : syntax.ExpressionBody?.Expression is { } arrow && (arrow is ThrowExpressionSyntax || ThrowHelper(arrow));
         if (!shape) return false;
-        body ??= syntax.ExpressionBody;
-        return !body!.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .Any(inv => model.GetSymbolInfo(inv).Symbol is IMethodSymbol m && (m.ReducedFrom ?? m).Locations.Any(l => l.IsInSource));
+        body ??= syntax.ExpressionBody!;
+        if (body.DescendantNodes().Any(n => n is AssignmentExpressionSyntax
+            || n is PrefixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PreIncrementExpression or (int)SyntaxKind.PreDecrementExpression }
+            || n is PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PostIncrementExpression or (int)SyntaxKind.PostDecrementExpression }))
+            return false;
+
+        foreach (var inv in body.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            if (inv.Expression is MemberAccessExpressionSyntax ma
+                && MutatingCalls.Contains(ma.Name.Identifier.Text)
+                && IsMutatingInstanceCall(inv, ma, model))
+                return false;
+            if (model.GetSymbolInfo(inv).Symbol is IMethodSymbol m)
+            {
+                if ((m.ReducedFrom ?? m).Locations.Any(l => l.IsInSource)) return false;
+                if (m.ReturnsVoid && !ThrowHelper(inv)) return false;
+            }
+        }
+        return true;
     }
 
     private static IMethodSymbol? EnclosingMethod(SyntaxNode node, SemanticModel model, CancellationToken ct)
