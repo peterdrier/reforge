@@ -935,6 +935,45 @@ public class TransformTests
         Assert.Empty(report.Edits);
     }
 
+    [Fact]
+    public async Task RemoveParameter_InferredTypeArgumentChanges_IsRefused()
+    {
+        const string code = """
+            namespace App;
+            public class Service
+            {
+                public string M<T>(T unused, T value) => typeof(T).Name;
+                public string Call(object o) => M(o, "x");
+            }
+            """;
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Service.cs", code)]));
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Service.M", "unused", Ct));
+
+        Assert.Contains("type argument", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task RemoveParameter_CompetingOverloadCallRedirected_IsRefused()
+    {
+        const string code = """
+            namespace App;
+            public class Service
+            {
+                public int M(int unused, object value) => 1;
+                public int M(object value, params int[] rest) => 2;
+                public int CallExisting() => M("x");
+            }
+            """;
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Service.cs", code)]));
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Service.M", "unused", Ct));
+
+        Assert.Contains("competing overload", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

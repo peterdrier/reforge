@@ -91,35 +91,46 @@ public static class RemoveParameterCommand
             return new TransformRefusal(
                 $"Cannot remove '{parameterName}': call-site argument(s) may have side effects and cannot be safely discarded at {string.Join(", ", sideEffects)}.");
 
+        var siblingCalls = await CompetingOverloadCallsAsync(solution, related, ct);
+
         // Nodes are found again by span in one root per document: a recoverable tree can hand out
         // a fresh root, so nodes from separate lookups are not the same instances.
         var targetAnnotation = new SyntaxAnnotation("reforge-remove-param-target");
-        var callAnnotation = new SyntaxAnnotation("reforge-remove-param-call");
         var after = solution;
-        var touchedDocs = declarations.Select(d => d.Document.Id).Concat(calls.Select(c => c.Document)).Distinct().ToList();
+        var callsByDoc = calls.Select((c, i) => (Call: c, Index: i)).ToLookup(x => x.Call.Document);
+        var siblingsByDoc = siblingCalls.ToLookup(s => s.Document);
+        var touchedDocs = declarations.Select(d => d.Document.Id)
+            .Concat(calls.Select(c => c.Document))
+            .Concat(siblingCalls.Select(s => s.Document))
+            .Distinct()
+            .ToList();
         foreach (var documentId in touchedDocs)
         {
             var declared = declarations.Where(d => d.Document.Id == documentId).Select(d => d.Span).ToHashSet();
-            var removals = calls.Where(c => c.Document == documentId).ToDictionary(c => c.Arguments, c => c.Remove);
+            var removals = callsByDoc[documentId].ToDictionary(x => x.Call.Arguments, x => (x.Call.Remove, x.Index));
+            var siblingSpans = siblingsByDoc[documentId].Select(s => s.InvocationSpan).ToHashSet();
             var root = (await solution.GetDocument(documentId)!.GetSyntaxRootAsync(ct))!;
             var nodes = root.DescendantNodes().Where(n => n switch
             {
                 BaseMethodDeclarationSyntax => declared.Contains(n.Span),
                 ArgumentListSyntax => removals.ContainsKey(n.Span),
+                InvocationExpressionSyntax => siblingSpans.Contains(n.Span),
                 _ => false
             });
             after = after.WithDocumentSyntaxRoot(documentId, root.ReplaceNodes(nodes, (original, current) => current switch
             {
                 BaseMethodDeclarationSyntax declaration => WithoutParameter(declaration, ordinal).WithAdditionalAnnotations(targetAnnotation),
-                ArgumentListSyntax arguments => arguments.WithArguments(Without(arguments.Arguments, removals[original.Span])).WithAdditionalAnnotations(callAnnotation),
+                ArgumentListSyntax arguments => arguments.WithArguments(Without(arguments.Arguments, removals[original.Span].Remove))
+                    .WithAdditionalAnnotations(new SyntaxAnnotation("reforge-remove-param-call", removals[original.Span].Index.ToString())),
+                InvocationExpressionSyntax invocation => invocation.WithAdditionalAnnotations(new SyntaxAnnotation("reforge-remove-param-sibling")),
                 _ => current
             }));
         }
 
-        if (calls.Count > 0)
+        if (calls.Count > 0 || siblingCalls.Count > 0)
         {
             var rebound = await VerifyCallBindingsAsync(after, declarations.Select(d => d.Document.Id).Distinct(),
-                calls.Select(c => c.Document).Distinct(), targetAnnotation, callAnnotation, ct);
+                calls, siblingCalls, targetAnnotation, ct);
             if (rebound is not null)
                 return new TransformRefusal($"Cannot remove '{parameterName}': {rebound}");
         }
@@ -128,15 +139,16 @@ public static class RemoveParameterCommand
     }
 
     /// <summary>
-    /// Rebinds every rewritten call in <paramref name="after"/> and verifies it still targets one of
-    /// the transformed declarations rather than silently resolving to a different overload.
+    /// Rebinds every rewritten call and every existing call to a competing overload in
+    /// <paramref name="after"/> and verifies that rewritten calls keep their target and inferred
+    /// type arguments, and that competing-overload calls are not redirected to the transformed method.
     /// </summary>
     private static async Task<string?> VerifyCallBindingsAsync(
         Solution after,
         IEnumerable<DocumentId> declarationDocs,
-        IEnumerable<DocumentId> callDocs,
+        List<Call> calls,
+        List<SiblingCall> siblingCalls,
         SyntaxAnnotation targetAnnotation,
-        SyntaxAnnotation callAnnotation,
         CancellationToken ct)
     {
         var expectedTargets = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
@@ -154,27 +166,92 @@ public static class RemoveParameterCommand
 
         if (expectedTargets.Count == 0) return null;
 
-        foreach (var docId in callDocs)
+        foreach (var docId in calls.Select(c => c.Document).Distinct())
         {
             var doc = after.GetDocument(docId);
             if (doc is null) continue;
             var root = await doc.GetSyntaxRootAsync(ct);
             var model = await doc.GetSemanticModelAsync(ct);
             if (root is null || model is null) continue;
-            foreach (var argList in root.GetAnnotatedNodes(callAnnotation).OfType<ArgumentListSyntax>())
+            foreach (var argList in root.GetAnnotatedNodes("reforge-remove-param-call").OfType<ArgumentListSyntax>())
             {
                 if (argList.Parent is not InvocationExpressionSyntax invocation) continue;
                 var bound = model.GetSymbolInfo(invocation, ct).Symbol as IMethodSymbol;
-                if (bound is not null && !expectedTargets.Contains((bound.ReducedFrom ?? bound).OriginalDefinition))
+                if (bound is null) continue;
+                var where = $"{Path.GetFileName(doc.FilePath)}:{invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
+                if (!expectedTargets.Contains((bound.ReducedFrom ?? bound).OriginalDefinition))
+                    return $"rewritten call at {where} would silently bind to '{bound.ToDisplayString()}' instead of the transformed method.";
+
+                var idxText = argList.GetAnnotations("reforge-remove-param-call").FirstOrDefault()?.Data;
+                if (int.TryParse(idxText, out var idx) && idx >= 0 && idx < calls.Count)
+                {
+                    var beforeTypes = calls[idx].TypeArguments;
+                    if (beforeTypes.Length > 0)
+                    {
+                        var afterTypes = TypeArgumentKeys(bound);
+                        if (!beforeTypes.SequenceEqual(afterTypes, StringComparer.Ordinal))
+                            return $"rewritten call at {where} would infer different type argument(s) (<{string.Join(", ", beforeTypes)}> -> <{string.Join(", ", afterTypes)}>).";
+                    }
+                }
+            }
+        }
+
+        foreach (var docId in siblingCalls.Select(s => s.Document).Distinct())
+        {
+            var doc = after.GetDocument(docId);
+            if (doc is null) continue;
+            var root = await doc.GetSyntaxRootAsync(ct);
+            var model = await doc.GetSemanticModelAsync(ct);
+            if (root is null || model is null) continue;
+            foreach (var invocation in root.GetAnnotatedNodes("reforge-remove-param-sibling").OfType<InvocationExpressionSyntax>())
+            {
+                var bound = model.GetSymbolInfo(invocation, ct).Symbol as IMethodSymbol;
+                if (bound is not null && expectedTargets.Contains((bound.ReducedFrom ?? bound).OriginalDefinition))
                 {
                     var where = $"{Path.GetFileName(doc.FilePath)}:{invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
-                    return $"rewritten call at {where} would silently bind to '{bound.ToDisplayString()}' instead of the transformed method.";
+                    return $"existing call to a competing overload at {where} would silently redirect to '{bound.ToDisplayString()}'.";
                 }
             }
         }
 
         return null;
     }
+
+    private sealed record SiblingCall(DocumentId Document, TextSpan InvocationSpan);
+
+    private static async Task<List<SiblingCall>> CompetingOverloadCallsAsync(
+        Solution solution, List<IMethodSymbol> related, CancellationToken ct)
+    {
+        var relatedSet = new HashSet<IMethodSymbol>(related, SymbolEqualityComparer.Default);
+        var siblings = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var m in related)
+        {
+            for (INamedTypeSymbol? t = m.ContainingType; t is not null; t = t.BaseType)
+                foreach (var member in t.GetMembers(m.Name).OfType<IMethodSymbol>())
+                    if (member.MethodKind == MethodKind.Ordinary && !relatedSet.Contains(member.OriginalDefinition))
+                        siblings.Add(member.OriginalDefinition);
+        }
+
+        var result = new List<SiblingCall>();
+        var seen = new HashSet<(DocumentId, TextSpan)>();
+        foreach (var sibling in siblings)
+            foreach (var referenced in await SymbolFinder.FindReferencesAsync(sibling, solution, ct))
+                foreach (var reference in referenced.Locations)
+                {
+                    if (reference.IsImplicit) continue;
+                    var root = await reference.Document.GetSyntaxRootAsync(ct);
+                    var name = root?.FindToken(reference.Location.SourceSpan.Start).Parent;
+                    if (name is null || InvocationOf(name) is not { } invocation) continue;
+                    if (seen.Add((reference.Document.Id, invocation.Span)))
+                        result.Add(new SiblingCall(reference.Document.Id, invocation.Span));
+                }
+        return result;
+    }
+
+    private static string[] TypeArgumentKeys(IMethodSymbol? method) =>
+        method is { TypeArguments.Length: > 0 }
+            ? method.TypeArguments.Select(t => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).ToArray()
+            : [];
 
     /// <summary>
     /// The method plus everything whose signature must change with it: interface members it
@@ -228,7 +305,7 @@ public static class RemoveParameterCommand
             .ToList();
     }
 
-    private sealed record Call(DocumentId Document, TextSpan Arguments, HashSet<int> Remove);
+    private sealed record Call(DocumentId Document, TextSpan Arguments, HashSet<int> Remove, string[] TypeArguments);
 
     /// <summary>
     /// Every invocation of a related method with the indices of the arguments bound to the
@@ -277,7 +354,7 @@ public static class RemoveParameterCommand
                             if (!IsSafeToDiscard(expr, model, ct))
                                 sideEffects.Add($"{where} ({expr})");
                         }
-                        calls.Add(new Call(reference.Document.Id, invocation.ArgumentList.Span, remove));
+                        calls.Add(new Call(reference.Document.Id, invocation.ArgumentList.Span, remove, TypeArgumentKeys(called)));
                     }
                 }
 
