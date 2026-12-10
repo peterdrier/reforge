@@ -953,6 +953,29 @@ public class TransformWave2Tests
         Assert.Empty(report.Edits);
     }
 
+    [Fact]
+    public async Task MoveMethod_ExtensionRedirectingAnotherExtensionInTargetNamespace_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [
+                ("Src.cs", """
+                    namespace SourceNs;
+                    public static class StringExt { public static int F(this string s) => 1; }
+                    """),
+                ("Dst.cs", """
+                    namespace TargetNs;
+                    public static class TargetExt { }
+                    public static class ObjectExt { public static int F(this object o) => 2; }
+                    public class Caller { public int Call() => "x".F(); }
+                    """)
+            ]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "StringExt.F", "TargetExt", Ct));
+
+        Assert.NotNull(report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

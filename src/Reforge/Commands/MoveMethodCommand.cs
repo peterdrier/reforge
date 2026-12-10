@@ -115,6 +115,10 @@ public static class MoveMethodCommand
             return new TransformRefusal(viewBlocker);
         if (await TransformRunner.DynamicCallBlockerAsync(solution, [method], $"move '{name}'", ct) is { } dynamicBlocker)
             return new TransformRefusal(dynamicBlocker);
+        if (sourceDocument.Project.Id != targetDocument.Project.Id
+            && sourceDocument.Project.CompilationOptions?.CheckOverflow != targetDocument.Project.CompilationOptions?.CheckOverflow)
+            return new TransformRefusal(
+                $"Cannot move '{name}': '{sourceDocument.Project.Name}' and '{targetDocument.Project.Name}' have different overflow-checking settings (CheckForOverflowUnderflow).");
 
         // Names in the moved code are looked up from inside the target's body, where it will sit.
         var targetPosition = ((TypeDeclarationSyntax)await targetReference.GetSyntaxAsync(ct)).OpenBraceToken.Span.End;
@@ -192,12 +196,21 @@ public static class MoveMethodCommand
                 }
             }
 
-        // ---- Existing calls to the target's (or its base types') same-named methods, which must not start calling the moved one.
+        // ---- Existing calls to the target's (or its base types') same-named methods, plus other
+        // extension methods of the same name when moving an extension method, which must not start calling the moved one.
         var competing = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
         for (INamedTypeSymbol? t = target; t is not null; t = t.BaseType)
             foreach (var sibling in t.GetMembers(method.Name).OfType<IMethodSymbol>())
                 if (!TransformRunner.IsSame(sibling.OriginalDefinition, method.OriginalDefinition))
                     competing.Add(sibling.OriginalDefinition);
+
+        if (method.IsExtensionMethod)
+        {
+            foreach (var found in await SymbolFinder.FindSourceDeclarationsAsync(solution, method.Name, ignoreCase: false, SymbolFilter.Member, ct))
+                if (found is IMethodSymbol { IsExtensionMethod: true } ext
+                    && !TransformRunner.IsSame(ext.OriginalDefinition, method.OriginalDefinition))
+                    competing.Add(ext.OriginalDefinition);
+        }
 
         foreach (var sibling in competing)
             foreach (var referenced in await SymbolFinder.FindReferencesAsync(sibling, solution, ct))
