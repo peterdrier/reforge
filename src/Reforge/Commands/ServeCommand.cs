@@ -2,6 +2,8 @@ using System.CommandLine;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.MSBuild;
 
 namespace Reforge.Commands;
@@ -28,23 +30,52 @@ public static class ServeCommand
             idleTimeoutOption
         };
 
-        command.SetAction(async (parseResult, cancellationToken) =>
+        command.SetAction((parseResult, cancellationToken) => RunAsync(
+            parseResult.GetValue(solutionOption),
+            parseResult.GetValue(portOption),
+            parseResult.GetValue(idleTimeoutOption),
+            cancellationToken));
+
+        return command;
+    }
+
+    /// <summary>How long the watcher must stay quiet before a burst of file events is applied.</summary>
+    private static readonly TimeSpan Debounce = TimeSpan.FromMilliseconds(300);
+
+    private static async Task RunAsync(string? solutionPath, int port, int idleMinutes, CancellationToken cancellationToken)
+    {
+        // Server messages go to the stderr captured here, never to Console.Error: a request
+        // redirects Console.Error into the client's response while it runs, and reloads run
+        // concurrently with requests, so a reload line would otherwise land in someone's output.
+        var log = Console.Error;
+
+        log.WriteLine("Loading workspace...");
+        var (solution, workspace) = await OpenWorkspaceCold(solutionPath, log);
+
+        // Set hot workspace so commands skip re-opening
+        WorkspaceHelper.HotSolution = solution;
+
+        var solutionFilePath = solution.FilePath!;
+        var solutionDir = Path.GetDirectoryName(solutionFilePath) ?? Directory.GetCurrentDirectory();
+        var portFile = Path.Combine(solutionDir, ".reforge-port");
+
+        // Shutdown is triggered by Ctrl+C (framework token), the `stop` command (shutdown
+        // sentinel), or the idle timeout — all converge on this token so the finally block's
+        // cleanup runs exactly once.
+        using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // Watcher callbacks only ever write to this channel; one loop owns every reload. Writing to
+        // a completed channel is a no-op, so a late event during shutdown touches nothing disposed.
+        var changes = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+        var reloadLoop = RunReloadLoopAsync(changes.Reader, solutionFilePath, log, shutdownCts.Token);
+
+        TcpListener? listener = null;
+        FileSystemWatcher[] watchers = [];
+        Timer? idleTimer = null;
+        var portFileWritten = false;
+        try
         {
-            var solutionPath = parseResult.GetValue(solutionOption);
-
-            // Open workspace once
-            Console.Error.WriteLine("Loading workspace...");
-            var (solution, workspace) = await OpenWorkspaceCold(solutionPath);
-
-            // Set hot workspace so commands skip re-opening
-            WorkspaceHelper.HotSolution = solution;
-
-            // Find solution directory for port file
-            var solutionDir = Path.GetDirectoryName(solution.FilePath) ?? Directory.GetCurrentDirectory();
-            var portFile = Path.Combine(solutionDir, ".reforge-port");
-
-            // Start TCP listener
-            var listener = new TcpListener(IPAddress.Loopback, parseResult.GetValue(portOption));
+            listener = new TcpListener(IPAddress.Loopback, port);
             listener.Start();
             var actualPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
@@ -52,150 +83,244 @@ public static class ServeCommand
             // ServerClient: it is the only place a client and server built from different commits
             // can discover the mismatch before committing to a wire format neither can parse.
             await File.WriteAllTextAsync(portFile, ServerClient.FormatPortFile(actualPort), cancellationToken);
+            portFileWritten = true;
 
-            Console.Error.WriteLine($"Reforge server listening on port {actualPort}");
-            Console.Error.WriteLine($"Port file: {portFile}");
-            Console.Error.WriteLine("Press Ctrl+C to stop.");
+            log.WriteLine($"Reforge server listening on port {actualPort}");
+            log.WriteLine($"Port file: {portFile}");
+            log.WriteLine("Press Ctrl+C to stop.");
 
-            // Watch for file changes and reload workspace when source files change
-            var solutionFilePath = solution.FilePath!;
-            var watcher = new FileSystemWatcher(solutionDir)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
-                EnableRaisingEvents = true
-            };
+            watchers = StartWatchers(solutionDir, solutionFilePath, changes.Writer, log);
 
-            watcher.Filters.Add("*.cs");
-            watcher.Filters.Add("*.csproj");
-            watcher.Filters.Add("*.slnx");
-            watcher.Filters.Add("*.sln");
-
-            var reloadLock = new SemaphoreSlim(1, 1);
-            Timer? debounceTimer = null;
-
-            void OnFileChanged(object sender, FileSystemEventArgs e)
-            {
-                // Skip bin/obj directories
-                if (e.FullPath.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar) ||
-                    e.FullPath.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) ||
-                    e.FullPath.Contains("/bin/") || e.FullPath.Contains("/obj/"))
-                    return;
-
-                debounceTimer?.Dispose();
-                debounceTimer = new Timer(async _ =>
-                {
-                    if (await reloadLock.WaitAsync(0)) // Non-blocking try
-                    {
-                        try
-                        {
-                            Console.Error.WriteLine("File changes detected, reloading workspace...");
-                            var sw = Stopwatch.StartNew();
-
-                            var newWorkspace = MSBuildWorkspace.Create();
-                            newWorkspace.RegisterWorkspaceFailedHandler(evt =>
-                            {
-                                // Suppress diagnostics during reload
-                            });
-                            var newSolution = await newWorkspace.OpenSolutionAsync(solutionFilePath);
-
-                            // Atomic swap — old solution remains usable for in-flight queries
-                            WorkspaceHelper.HotSolution = newSolution;
-
-                            // Let the old workspace get GC'd rather than disposing it
-                            // while in-flight queries might still reference the old solution
-
-                            sw.Stop();
-                            Console.Error.WriteLine($"Workspace reloaded in {sw.ElapsedMilliseconds}ms");
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.Error.WriteLine($"Reload failed: {ex.Message}");
-                        }
-                        finally
-                        {
-                            reloadLock.Release();
-                        }
-                    }
-                }, null, 500, Timeout.Infinite);
-            }
-
-            watcher.Changed += OnFileChanged;
-            watcher.Created += OnFileChanged;
-            watcher.Deleted += OnFileChanged;
-            watcher.Renamed += (s, e) => OnFileChanged(s, e);
-
-            // Shutdown is triggered by Ctrl+C (framework token), the `stop` command
-            // (shutdown sentinel), or the idle timeout — all converge on this token so
-            // the finally block's cleanup runs exactly once.
-            using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
-            var idleMinutes = parseResult.GetValue(idleTimeoutOption);
             var idleMs = idleMinutes > 0 ? idleMinutes * 60_000 : Timeout.Infinite;
-            Timer? idleTimer = null;
             if (idleMs != Timeout.Infinite)
             {
-                Console.Error.WriteLine($"Idle timeout: {idleMinutes} min.");
+                log.WriteLine($"Idle timeout: {idleMinutes} min.");
                 idleTimer = new Timer(_ =>
                 {
-                    Console.Error.WriteLine($"Idle timeout ({idleMinutes} min) reached, shutting down.");
+                    log.WriteLine($"Idle timeout ({idleMinutes} min) reached, shutting down.");
                     shutdownCts.Cancel();
                 }, null, idleMs, Timeout.Infinite);
             }
 
-            try
+            while (!shutdownCts.IsCancellationRequested)
             {
-                while (!shutdownCts.IsCancellationRequested)
+                TcpClient client;
+                try
                 {
-                    TcpClient client;
-                    try
-                    {
-                        client = await listener.AcceptTcpClientAsync(shutdownCts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
+                    client = await listener.AcceptTcpClientAsync(shutdownCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
 
-                    // Pause the idle timer while handling so an in-flight query is never
-                    // interrupted; restart it once the query completes.
-                    idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                // Pause the idle timer while handling so an in-flight query is never
+                // interrupted; restart it once the query completes.
+                idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
 
-                    // Process clients sequentially — Roslyn isn't thread-safe for mutations
-                    await HandleClientAsync(client, shutdownCts);
+                // Process clients sequentially — Roslyn isn't thread-safe for mutations
+                await HandleClientAsync(client, shutdownCts);
 
-                    idleTimer?.Change(idleMs, Timeout.Infinite);
+                idleTimer?.Change(idleMs, Timeout.Infinite);
+            }
+        }
+        finally
+        {
+            // Teardown order matters: everything that can still call into shutdownCts or the
+            // channel is stopped and awaited before anything it touches goes away.
+            if (idleTimer is not null)
+                await idleTimer.DisposeAsync(); // waits out a callback already running
+            foreach (var watcher in watchers)
+                watcher.Dispose();
+            changes.Writer.TryComplete();
+            shutdownCts.Cancel();
+            await reloadLoop; // never faults; it logs its own failures
+            listener?.Stop();
+            WorkspaceHelper.HotSolution = null;
+            workspace.Dispose();
+
+            if (portFileWritten)
+            {
+                // Best effort: a locked or permission-denied port file must not turn a clean
+                // shutdown into a failure. `stop` and the client both treat a stale one as no server.
+                try { File.Delete(portFile); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    log.WriteLine($"Could not remove port file {portFile}: {ex.Message}");
                 }
             }
-            finally
-            {
-                idleTimer?.Dispose();
-                debounceTimer?.Dispose();
-                watcher.Dispose();
-                listener.Stop();
-                WorkspaceHelper.HotSolution = null;
-                workspace.Dispose();
-
-                // Clean up port file
-                try { File.Delete(portFile); } catch { }
-            }
-        });
-
-        return command;
+        }
     }
 
-    private static async Task<(Microsoft.CodeAnalysis.Solution, MSBuildWorkspace)> OpenWorkspaceCold(string? solutionPath)
+    private static async Task<(Solution, MSBuildWorkspace)> OpenWorkspaceCold(string? solutionPath, TextWriter log)
     {
         var resolved = solutionPath ?? WorkspaceHelper.FindSolutionFile();
 
         var workspace = MSBuildWorkspace.Create();
         workspace.RegisterWorkspaceFailedHandler(e =>
         {
-            Console.Error.WriteLine($"workspace: {e.Diagnostic.Message}");
+            log.WriteLine($"workspace: {e.Diagnostic.Message}");
         });
 
         var solution = await workspace.OpenSolutionAsync(resolved);
         return (solution, workspace);
+    }
+
+    /// <summary>
+    /// Two watchers: one for source files and the build inputs that decide which sources exist, one
+    /// for folders — moving or deleting a folder raises one event for the folder and none for the
+    /// files in it, so without the second a folder move would leave the solution stale.
+    /// </summary>
+    private static FileSystemWatcher[] StartWatchers(
+        string root, string solutionFilePath, ChannelWriter<string> changes, TextWriter log)
+    {
+        void Enqueue(string path)
+        {
+            if (!IncrementalWorkspaceUpdater.IsIgnored(root, path))
+                changes.TryWrite(path);
+        }
+
+        var files = new FileSystemWatcher(root)
+        {
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
+            InternalBufferSize = 64 * 1024
+        };
+        foreach (var filter in new[]
+                 {
+                     "*.cs", "*.csproj", "*.slnx", "*.sln",
+                     "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"
+                 })
+            files.Filters.Add(filter);
+
+        var folders = new FileSystemWatcher(root)
+        {
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.DirectoryName,
+            InternalBufferSize = 64 * 1024
+        };
+
+        var watchers = new[] { files, folders };
+        foreach (var watcher in watchers)
+        {
+            watcher.Changed += (_, e) => Enqueue(e.FullPath);
+            watcher.Created += (_, e) => Enqueue(e.FullPath);
+            watcher.Deleted += (_, e) => Enqueue(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                Enqueue(e.OldFullPath);
+                Enqueue(e.FullPath);
+            };
+            // A buffer overflow means events were lost, so nothing short of a full reload is
+            // trustworthy. The solution file is a build input, which forces exactly that.
+            watcher.Error += (_, e) =>
+            {
+                log.WriteLine($"File watcher error ({e.GetException().Message}); scheduling a full reload.");
+                changes.TryWrite(solutionFilePath);
+            };
+            watcher.EnableRaisingEvents = true;
+        }
+
+        return watchers;
+    }
+
+    /// <summary>
+    /// The only writer of <see cref="WorkspaceHelper.HotSolution"/> while the server runs. Batches
+    /// file events until the watcher is quiet for <see cref="Debounce"/>, then applies them. Events
+    /// that arrive during a reload queue up for the next batch rather than being dropped. Exits
+    /// when <paramref name="ct"/> is cancelled or the channel completes, and never faults: a failed
+    /// reload is logged and the previous solution stays live.
+    /// </summary>
+    private static async Task RunReloadLoopAsync(
+        ChannelReader<string> changes, string solutionFilePath, TextWriter log, CancellationToken ct)
+    {
+        var batch = new HashSet<string>(StringComparer.Ordinal);
+        var fullReloadPending = false;
+        try
+        {
+            while (await changes.WaitToReadAsync(ct))
+            {
+                Drain(changes, batch);
+                do await Task.Delay(Debounce, ct);
+                while (Drain(changes, batch) > 0);
+
+                try
+                {
+                    await ApplyChangesAsync(batch, solutionFilePath, forceFullReload: fullReloadPending, log, ct);
+                    fullReloadPending = false;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    // Remember that the solution missed a batch so a later single-file edit cannot
+                    // apply incrementally on top of stale project state.
+                    fullReloadPending = true;
+                    log.WriteLine($"Reload failed: {ex.Message}");
+                }
+                batch.Clear();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // shutting down
+        }
+    }
+
+    private static int Drain(ChannelReader<string> changes, HashSet<string> batch)
+    {
+        var count = 0;
+        for (; changes.TryRead(out var path); count++)
+            batch.Add(path);
+        return count;
+    }
+
+    private static async Task ApplyChangesAsync(
+        IReadOnlyCollection<string> paths, string solutionFilePath, bool forceFullReload, TextWriter log, CancellationToken ct)
+    {
+        var current = WorkspaceHelper.HotSolution;
+        if (current is null) return;
+
+        var sw = Stopwatch.StartNew();
+        string fullReloadReason;
+        if (forceFullReload)
+        {
+            fullReloadReason = "previous reload failed";
+        }
+        else
+        {
+            var result = await IncrementalWorkspaceUpdater.ApplyAsync(current, paths, ct);
+            if (result.Solution is not null)
+            {
+                if (result.FilesApplied == 0) return;
+
+                // Immutable snapshot swap: a query already running keeps the Solution it started with.
+                WorkspaceHelper.HotSolution = result.Solution;
+                log.WriteLine($"Workspace incrementally updated ({result.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
+                return;
+            }
+            fullReloadReason = result.FullReloadReason ?? "incremental update declined";
+        }
+
+        log.WriteLine($"File changes need a full reload ({fullReloadReason}); reloading workspace...");
+        var workspace = MSBuildWorkspace.Create();
+        workspace.RegisterWorkspaceFailedHandler(_ =>
+        {
+            // Suppress diagnostics during reload
+        });
+        Solution reloaded;
+        try
+        {
+            reloaded = await workspace.OpenSolutionAsync(solutionFilePath, cancellationToken: ct);
+        }
+        catch
+        {
+            workspace.Dispose();
+            throw;
+        }
+
+        // Swap, and let the previous workspace be collected rather than disposed: an in-flight
+        // query may still hold a Solution from it.
+        WorkspaceHelper.HotSolution = reloaded;
+        log.WriteLine($"Workspace reloaded in {sw.ElapsedMilliseconds}ms");
     }
 
     private static async Task HandleClientAsync(TcpClient client, CancellationTokenSource shutdownCts)

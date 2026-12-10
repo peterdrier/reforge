@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
@@ -24,99 +23,70 @@ public static class UsagesCommand
 
         command.SetAction(async (parseResult, cancellationToken) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(typeArg)!;
             var namespaceFilter = parseResult.GetValue(inOption);
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("usages", parseResult.GetValue(solutionOption), symbolQuery, format,
+                async (solution, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("usages", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("usages", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                if (symbols.Count > 1)
-                {
-                    var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
-                    OutputFormatter.WriteMessage("usages",
-                        $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                    sw.Stop();
-                    Telemetry.Log("usages", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                if (symbols[0] is not INamedTypeSymbol typeSymbol)
-                {
-                    OutputFormatter.WriteMessage("usages",
-                        $"'{symbolQuery}' is not a type (it is a {symbols[0].Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("usages", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var refs = await SymbolFinder.FindReferencesAsync(typeSymbol, solution, cancellationToken);
-                var entries = new List<ResultEntry>();
-
-                foreach (var refGroup in refs)
-                {
-                    foreach (var refLocation in refGroup.Locations)
+                    if (symbol is not INamedTypeSymbol typeSymbol)
                     {
-                        var location = refLocation.Location;
-                        if (!location.IsInSource || location.SourceTree is null)
-                            continue;
-
-                        var root = await location.SourceTree.GetRootAsync(cancellationToken);
-                        var node = root.FindNode(location.SourceSpan);
-                        var usageKind = ClassifyUsage(node);
-
-                        // Namespace filter: find the containing type and check its namespace
-                        if (namespaceFilter is not null)
-                        {
-                            var containingNs = GetContainingNamespace(node, location, solution);
-                            if (containingNs is null ||
-                                !containingNs.StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase))
-                                continue;
-                        }
-
-                        var entry = LocationHelper.ToResultEntry(refLocation, solutionDir);
-                        entries.Add(entry with
-                        {
-                            Context = $"[{usageKind}] {entry.Context}"
-                        });
+                        OutputFormatter.WriteMessage("usages",
+                            $"'{symbolQuery}' is not a type (it is a {symbol.Kind}).", format);
+                        return 0;
                     }
-                }
 
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && entries.Count > limit.Value)
-                {
-                    totalBeforeLimit = entries.Count;
-                    entries = entries.Take(limit.Value).ToList();
-                }
+                    var refs = await SymbolFinder.FindReferencesAsync(typeSymbol, solution, cancellationToken);
+                    var entries = new List<ResultEntry>();
 
-                OutputFormatter.WriteResults(
-                    "usages",
-                    typeSymbol.ToDisplayString(),
-                    entries,
-                    format,
-                    entry => entry,
-                    totalBeforeLimit);
+                    foreach (var refGroup in refs)
+                    {
+                        foreach (var refLocation in refGroup.Locations)
+                        {
+                            var location = refLocation.Location;
+                            if (!location.IsInSource || location.SourceTree is null)
+                                continue;
 
-                sw.Stop();
-                Telemetry.Log("usages", symbolQuery, totalBeforeLimit ?? entries.Count, sw.ElapsedMilliseconds);
-            }
+                            var root = await location.SourceTree.GetRootAsync(cancellationToken);
+                            var node = root.FindNode(location.SourceSpan);
+                            var usageKind = ClassifyUsage(node);
+
+                            // Namespace filter: find the containing type and check its namespace
+                            if (namespaceFilter is not null)
+                            {
+                                var containingNs = GetContainingNamespace(node, location, solution);
+                                if (containingNs is null ||
+                                    !containingNs.StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                            }
+
+                            var entry = LocationHelper.ToResultEntry(refLocation, solutionDir);
+                            entries.Add(entry with
+                            {
+                                Context = $"[{usageKind}] {entry.Context}"
+                            });
+                        }
+                    }
+
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && entries.Count > limit.Value)
+                    {
+                        totalBeforeLimit = entries.Count;
+                        entries = entries.Take(limit.Value).ToList();
+                    }
+
+                    OutputFormatter.WriteResults(
+                        "usages",
+                        typeSymbol.ToDisplayString(),
+                        entries,
+                        format,
+                        entry => entry,
+                        totalBeforeLimit);
+
+                    return totalBeforeLimit ?? entries.Count;
+                });
         });
 
         return command;
