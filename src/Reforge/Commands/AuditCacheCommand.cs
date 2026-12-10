@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
@@ -25,95 +24,64 @@ public static class AuditCacheCommand
             cacheMethodOption
         };
 
-        command.SetAction(async (parseResult, cancellationToken) =>
-        {
-            var solutionPath = parseResult.GetValue(solutionOption);
-            var format = parseResult.GetValue(formatOption);
-            var limit = parseResult.GetValue(limitOption);
-            var extraCacheMethods = parseResult.GetValue(cacheMethodOption) ?? [];
-            var sw = Stopwatch.StartNew();
-
-            var cacheMethodNames = new HashSet<string>(DefaultCacheMethodNames, StringComparer.Ordinal);
-            foreach (var m in extraCacheMethods)
-                cacheMethodNames.Add(m);
-
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var results = new List<ResultEntry>();
-
-                await foreach (var (project, document, root, semanticModel) in
-                    SolutionWalker.ProductionDocumentsAsync(solution, cancellationToken))
-                {
-                    var classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>();
-
-                    foreach (var classDecl in classes)
-                    {
-                        var classSymbol = semanticModel.GetDeclaredSymbol(classDecl, cancellationToken) as INamedTypeSymbol;
-                        if (classSymbol is null)
-                            continue;
-
-                        // Find constructor fields/params
-                        var (hasDbContext, cacheFieldNames) = AnalyzeClassDependencies(classSymbol);
-
-                        if (!hasDbContext || cacheFieldNames.Count == 0)
-                            continue;
-
-                        // Build a set of method names in this class that touch the cache
-                        var methodsThatTouchCache = new HashSet<string>(StringComparer.Ordinal);
-                        foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
-                        {
-                            if (MethodTouchesCache(method, cacheFieldNames, cacheMethodNames))
-                            {
-                                var name = method.Identifier.Text;
-                                methodsThatTouchCache.Add(name);
-                            }
-                        }
-
-                        // Now find methods that call SaveChanges but don't touch cache
-                        foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
-                        {
-                            if (!MethodCallsSaveChanges(method))
-                                continue;
-
-                            bool touchesCache = MethodTouchesCache(method, cacheFieldNames, cacheMethodNames);
-
-                            // One-level-deep: check if any same-class method call touches cache
-                            if (!touchesCache)
-                            {
-                                touchesCache = CallsSameClassMethodThatTouchesCache(
-                                    method, semanticModel, classSymbol, methodsThatTouchCache, cancellationToken);
-                            }
-
-                            if (!touchesCache)
-                            {
-                                var lineSpan = method.Identifier.GetLocation().GetLineSpan();
-                                var filePath = LocationHelper.NormalizePath(lineSpan.Path, solutionDir);
-                                var line = lineSpan.StartLinePosition.Line + 1;
-                                var column = lineSpan.StartLinePosition.Character + 1;
-                                var context = $"{method.Identifier.Text} — SaveChangesAsync without cache eviction";
-                                results.Add(new ResultEntry(filePath, line, column, context, classSymbol.Name));
-                            }
-                        }
-                    }
-                }
-
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && results.Count > limit.Value)
-                {
-                    totalBeforeLimit = results.Count;
-                    results = results.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults("audit-cache", "issues", results, format, r => r, totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("audit-cache", "", totalBeforeLimit ?? results.Count, sw.ElapsedMilliseconds);
-            }
-        });
+        AuditRuleRunner.SetAction(command, solutionOption, formatOption, limitOption, parseResult =>
+            new Rule([.. DefaultCacheMethodNames, .. parseResult.GetValue(cacheMethodOption) ?? []]));
 
         return command;
+    }
+
+    private sealed class Rule(HashSet<string> cacheMethodNames) : IAuditRule
+    {
+        public string Command => "audit-cache";
+        public string Subject => "issues";
+        public string TelemetryArgs => "";
+        public bool OnePerLocation => false;
+
+        public void Check(SolutionDocument document, string solutionDir, List<ResultEntry> findings, CancellationToken ct)
+        {
+            foreach (var classDecl in document.Root.DescendantNodes().OfType<ClassDeclarationSyntax>())
+            {
+                var classSymbol = document.Model.GetDeclaredSymbol(classDecl, ct) as INamedTypeSymbol;
+                if (classSymbol is null)
+                    continue;
+
+                // Find constructor fields/params
+                var (hasDbContext, cacheFieldNames) = AnalyzeClassDependencies(classSymbol);
+
+                if (!hasDbContext || cacheFieldNames.Count == 0)
+                    continue;
+
+                // Build a set of method names in this class that touch the cache
+                var methodsThatTouchCache = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
+                {
+                    if (MethodTouchesCache(method, cacheFieldNames, cacheMethodNames))
+                        methodsThatTouchCache.Add(method.Identifier.Text);
+                }
+
+                // Now find methods that call SaveChanges but don't touch cache
+                foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
+                {
+                    if (!MethodCallsSaveChanges(method))
+                        continue;
+
+                    bool touchesCache = MethodTouchesCache(method, cacheFieldNames, cacheMethodNames);
+
+                    // One-level-deep: check if any same-class method call touches cache
+                    if (!touchesCache)
+                    {
+                        touchesCache = CallsSameClassMethodThatTouchesCache(
+                            method, document.Model, classSymbol, methodsThatTouchCache, ct);
+                    }
+
+                    if (!touchesCache)
+                    {
+                        findings.Add(AuditRuleRunner.Finding(method.Identifier.GetLocation(), solutionDir,
+                            $"{method.Identifier.Text} — SaveChangesAsync without cache eviction", classSymbol.Name));
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -144,7 +112,7 @@ public static class AuditCacheCommand
             if (fieldType is null || fieldName is null)
                 continue;
 
-            if (IsDbContextType(fieldType))
+            if (DbContextAnalyzer.IsDbContextType(fieldType))
                 hasDbContext = true;
 
             if (IsCacheType(fieldType))
@@ -156,25 +124,13 @@ public static class AuditCacheCommand
         {
             foreach (var param in ctor.Parameters)
             {
-                if (IsDbContextType(param.Type))
+                if (DbContextAnalyzer.IsDbContextType(param.Type))
                     hasDbContext = true;
                 // Constructor params with cache types might map to fields we already found
             }
         }
 
         return (hasDbContext, cacheFieldNames);
-    }
-
-    private static bool IsDbContextType(ITypeSymbol type)
-    {
-        var current = type;
-        while (current != null)
-        {
-            if (current.Name == "DbContext" || current.Name.EndsWith("DbContext"))
-                return true;
-            current = current.BaseType;
-        }
-        return false;
     }
 
     private static bool IsCacheType(ITypeSymbol type)
@@ -202,7 +158,7 @@ public static class AuditCacheCommand
         foreach (var invocation in invocations)
         {
             var methodName = GetInvokedMethodName(invocation);
-            if (methodName is "SaveChangesAsync" or "SaveChanges")
+            if (methodName is not null && WriteVocabulary.IsSaveChanges(methodName))
                 return true;
         }
         return false;

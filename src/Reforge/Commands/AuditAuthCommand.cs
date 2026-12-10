@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
@@ -11,99 +10,73 @@ public static class AuditAuthCommand
     {
         var command = new Command("audit-auth", "Find controller actions missing security attributes");
 
-        command.SetAction(async (parseResult, cancellationToken) =>
-        {
-            var solutionPath = parseResult.GetValue(solutionOption);
-            var format = parseResult.GetValue(formatOption);
-            var limit = parseResult.GetValue(limitOption);
-            var sw = Stopwatch.StartNew();
-
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var results = new List<ResultEntry>();
-
-                await foreach (var (project, document, root, semanticModel) in
-                    SolutionWalker.ProductionDocumentsAsync(solution, cancellationToken))
-                {
-                    var classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>();
-
-                    foreach (var classDecl in classes)
-                    {
-                        var classSymbol = semanticModel.GetDeclaredSymbol(classDecl, cancellationToken) as INamedTypeSymbol;
-                        if (classSymbol is null)
-                            continue;
-
-                        if (!IsController(classDecl, classSymbol))
-                            continue;
-
-                        var classHasAuthorize = HasAttributeOnClassOrBase(classSymbol, "Authorize");
-                        var classHasAutoValidateAntiforgery = HasAttributeOnClassOrBase(classSymbol, "AutoValidateAntiforgeryToken");
-
-                        foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
-                        {
-                            // Only check public methods
-                            if (!method.Modifiers.Any(m => m.Text == "public"))
-                                continue;
-
-                            var attrs = method.AttributeLists;
-
-                            bool hasHttpPost = HasAttribute(attrs, "HttpPost");
-                            bool hasHttpPut = HasAttribute(attrs, "HttpPut");
-                            bool hasHttpDelete = HasAttribute(attrs, "HttpDelete");
-                            bool hasHttpPatch = HasAttribute(attrs, "HttpPatch");
-                            bool hasHttpGet = HasAttribute(attrs, "HttpGet");
-                            bool hasRoute = HasAttribute(attrs, "Route");
-
-                            // Skip non-actions: no HTTP verb and no [Route]
-                            if (!hasHttpPost && !hasHttpPut && !hasHttpDelete && !hasHttpPatch && !hasHttpGet && !hasRoute)
-                                continue;
-
-                            bool isMutating = hasHttpPost || hasHttpPut || hasHttpDelete || hasHttpPatch;
-                            bool hasMethodAuthorize = HasAttribute(attrs, "Authorize");
-                            bool hasMethodAllowAnonymous = HasAttribute(attrs, "AllowAnonymous");
-                            bool hasMethodValidateAntiforgeryToken = HasAttribute(attrs, "ValidateAntiForgeryToken");
-                            bool hasMethodIgnoreAntiforgeryToken = HasAttribute(attrs, "IgnoreAntiforgeryToken");
-
-                            var lineSpan = method.Identifier.GetLocation().GetLineSpan();
-                            var filePath = LocationHelper.NormalizePath(lineSpan.Path, solutionDir);
-                            var line = lineSpan.StartLinePosition.Line + 1;
-                            var column = lineSpan.StartLinePosition.Character + 1;
-
-                            // Check 1: mutating action missing [Authorize]
-                            if (isMutating && !classHasAuthorize && !hasMethodAuthorize && !hasMethodAllowAnonymous)
-                            {
-                                var verb = GetHttpVerb(hasHttpPost, hasHttpPut, hasHttpDelete, hasHttpPatch);
-                                var context = $"[{verb}] {method.Identifier.Text} — missing [Authorize]";
-                                results.Add(new ResultEntry(filePath, line, column, context, classSymbol.Name));
-                            }
-
-                            // Check 2: POST action missing [ValidateAntiForgeryToken]
-                            if (hasHttpPost && !classHasAutoValidateAntiforgery && !hasMethodValidateAntiforgeryToken && !hasMethodIgnoreAntiforgeryToken)
-                            {
-                                var context = $"[HttpPost] {method.Identifier.Text} — missing [ValidateAntiForgeryToken]";
-                                results.Add(new ResultEntry(filePath, line, column, context, classSymbol.Name));
-                            }
-                        }
-                    }
-                }
-
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && results.Count > limit.Value)
-                {
-                    totalBeforeLimit = results.Count;
-                    results = results.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults("audit-auth", "issues", results, format, r => r, totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("audit-auth", "", totalBeforeLimit ?? results.Count, sw.ElapsedMilliseconds);
-            }
-        });
+        AuditRuleRunner.SetAction(command, solutionOption, formatOption, limitOption, _ => new Rule());
 
         return command;
+    }
+
+    private sealed class Rule : IAuditRule
+    {
+        public string Command => "audit-auth";
+        public string Subject => "issues";
+        public string TelemetryArgs => "";
+        public bool OnePerLocation => false;
+
+        public void Check(SolutionDocument document, string solutionDir, List<ResultEntry> findings, CancellationToken ct)
+        {
+            foreach (var classDecl in document.Root.DescendantNodes().OfType<ClassDeclarationSyntax>())
+            {
+                var classSymbol = document.Model.GetDeclaredSymbol(classDecl, ct) as INamedTypeSymbol;
+                if (classSymbol is null)
+                    continue;
+
+                if (!IsController(classDecl, classSymbol))
+                    continue;
+
+                var classHasAuthorize = HasAttributeOnClassOrBase(classSymbol, "Authorize");
+                var classHasAutoValidateAntiforgery = HasAttributeOnClassOrBase(classSymbol, "AutoValidateAntiforgeryToken");
+
+                foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
+                {
+                    // Only check public methods
+                    if (!method.Modifiers.Any(m => m.Text == "public"))
+                        continue;
+
+                    var attrs = method.AttributeLists;
+
+                    bool hasHttpPost = HasAttribute(attrs, "HttpPost");
+                    bool hasHttpPut = HasAttribute(attrs, "HttpPut");
+                    bool hasHttpDelete = HasAttribute(attrs, "HttpDelete");
+                    bool hasHttpPatch = HasAttribute(attrs, "HttpPatch");
+                    bool hasHttpGet = HasAttribute(attrs, "HttpGet");
+                    bool hasRoute = HasAttribute(attrs, "Route");
+
+                    // Skip non-actions: no HTTP verb and no [Route]
+                    if (!hasHttpPost && !hasHttpPut && !hasHttpDelete && !hasHttpPatch && !hasHttpGet && !hasRoute)
+                        continue;
+
+                    bool isMutating = hasHttpPost || hasHttpPut || hasHttpDelete || hasHttpPatch;
+                    bool hasMethodAuthorize = HasAttribute(attrs, "Authorize");
+                    bool hasMethodAllowAnonymous = HasAttribute(attrs, "AllowAnonymous");
+                    bool hasMethodValidateAntiforgeryToken = HasAttribute(attrs, "ValidateAntiForgeryToken");
+                    bool hasMethodIgnoreAntiforgeryToken = HasAttribute(attrs, "IgnoreAntiforgeryToken");
+
+                    void Report(string context) => findings.Add(AuditRuleRunner.Finding(
+                        method.Identifier.GetLocation(), solutionDir, context, classSymbol.Name));
+
+                    // Check 1: mutating action missing [Authorize]
+                    if (isMutating && !classHasAuthorize && !hasMethodAuthorize && !hasMethodAllowAnonymous)
+                    {
+                        var verb = GetHttpVerb(hasHttpPost, hasHttpPut, hasHttpDelete, hasHttpPatch);
+                        Report($"[{verb}] {method.Identifier.Text} — missing [Authorize]");
+                    }
+
+                    // Check 2: POST action missing [ValidateAntiForgeryToken]
+                    if (hasHttpPost && !classHasAutoValidateAntiforgery && !hasMethodValidateAntiforgeryToken && !hasMethodIgnoreAntiforgeryToken)
+                        Report($"[HttpPost] {method.Identifier.Text} — missing [ValidateAntiForgeryToken]");
+                }
+            }
+        }
     }
 
     private static bool IsController(ClassDeclarationSyntax classDecl, INamedTypeSymbol classSymbol)

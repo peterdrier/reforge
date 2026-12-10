@@ -16,15 +16,6 @@ public static class AuditDownstreamCommand
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private static readonly HashSet<string> WriteApiNames = new(StringComparer.Ordinal)
-    {
-        "Add", "AddAsync", "AddRange", "AddRangeAsync",
-        "Update", "UpdateRange",
-        "Remove", "RemoveRange",
-        "ExecuteDelete", "ExecuteDeleteAsync",
-        "ExecuteUpdate", "ExecuteUpdateAsync"
-    };
-
     public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
     {
         var typeArg = new Argument<string>("class")
@@ -347,7 +338,7 @@ public static class AuditDownstreamCommand
     private static bool HasSaveChanges(IEnumerable<SyntaxNode> bodyNodes) =>
         bodyNodes.OfType<InvocationExpressionSyntax>().Any(inv =>
             inv.Expression is MemberAccessExpressionSyntax sma
-            && (sma.Name.Identifier.Text == "SaveChangesAsync" || sma.Name.Identifier.Text == "SaveChanges"));
+            && WriteVocabulary.IsSaveChanges(sma.Name.Identifier.Text));
 
     private static async Task<(MethodDeclarationSyntax? MethodDecl, SemanticModel? SemanticModel)> GetSyntaxAndModelAsync(
         IMethodSymbol method, Solution solution, CancellationToken ct)
@@ -379,7 +370,7 @@ public static class AuditDownstreamCommand
         {
             if (current.Parent is MemberAccessExpressionSyntax parentMa
                 && parentMa.Expression == current
-                && WriteApiNames.Contains(parentMa.Name.Identifier.Text))
+                && WriteVocabulary.IsAuditDownstreamWriteName(parentMa.Name.Identifier.Text))
             {
                 return (true, parentMa.Name.Identifier.Text);
             }
@@ -451,7 +442,7 @@ public static class AuditDownstreamCommand
         var calledName = ma.Name.Identifier.Text;
 
         // Drop SaveChanges* from the call list (already implicit in DbSet write classification).
-        if (calledName is "SaveChangesAsync" or "SaveChanges")
+        if (WriteVocabulary.IsSaveChanges(calledName))
             return new InvocationClassification(InvocationKind.Ignored, "", null);
 
         if (TryGetInstanceReceiver(ma.Expression, instanceMembers, out var receiverName, out var receiverType))

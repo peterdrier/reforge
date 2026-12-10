@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -21,124 +20,76 @@ public static class AuditImmutableCommand
             typesOption
         };
 
-        command.SetAction(async (parseResult, cancellationToken) =>
-        {
-            var solutionPath = parseResult.GetValue(solutionOption);
-            var format = parseResult.GetValue(formatOption);
-            var limit = parseResult.GetValue(limitOption);
-            var typesRaw = parseResult.GetValue(typesOption)!;
-            var sw = Stopwatch.StartNew();
-
-            var protectedNames = typesRaw
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .ToHashSet(StringComparer.Ordinal);
-
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var entries = new List<ResultEntry>();
-
-                var mutatingMethods = new HashSet<string>(StringComparer.Ordinal)
-                {
-                    "Remove", "RemoveRange", "Update"
-                };
-                var bulkMutatingMethods = new HashSet<string>(StringComparer.Ordinal)
-                {
-                    "ExecuteUpdate", "ExecuteDelete", "ExecuteUpdateAsync", "ExecuteDeleteAsync"
-                };
-
-                await foreach (var (project, document, root, semanticModel) in
-                    SolutionWalker.ProductionDocumentsAsync(solution, cancellationToken))
-                {
-                    // 1. Check invocations for DbSet<T>.Remove/RemoveRange/Update/ExecuteUpdate/ExecuteDelete
-                    foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
-                    {
-                        if (invocation.Expression is not MemberAccessExpressionSyntax memberAccess)
-                            continue;
-
-                        var methodName = memberAccess.Name.Identifier.Text;
-
-                        if (mutatingMethods.Contains(methodName))
-                        {
-                            // Check if receiver is DbSet<T> where T is protected
-                            var receiverTypeInfo = semanticModel.GetTypeInfo(memberAccess.Expression);
-                            if (IsProtectedDbSet(receiverTypeInfo.Type, protectedNames))
-                            {
-                                var entityTypeName = GetDbSetEntityTypeName(receiverTypeInfo.Type);
-                                AddViolation(entries, invocation, root.SyntaxTree, solutionDir,
-                                    $"{methodName} on append-only type {entityTypeName}");
-                            }
-                        }
-                        else if (bulkMutatingMethods.Contains(methodName))
-                        {
-                            // These can be called on IQueryable chains — check the root of the chain
-                            var rootReceiver = GetChainRoot(memberAccess);
-                            var rootTypeInfo = semanticModel.GetTypeInfo(rootReceiver);
-                            if (IsProtectedDbSet(rootTypeInfo.Type, protectedNames))
-                            {
-                                var entityTypeName = GetDbSetEntityTypeName(rootTypeInfo.Type);
-                                AddViolation(entries, invocation, root.SyntaxTree, solutionDir,
-                                    $"{methodName} on append-only type {entityTypeName}");
-                            }
-                        }
-                    }
-
-                    // 2. Check property assignments on protected types
-                    foreach (var assignment in root.DescendantNodes().OfType<AssignmentExpressionSyntax>())
-                    {
-                        if (assignment.Left is not MemberAccessExpressionSyntax memberAccess)
-                            continue;
-
-                        var receiverSymbol = semanticModel.GetSymbolInfo(memberAccess.Expression).Symbol;
-                        ITypeSymbol? receiverType = receiverSymbol switch
-                        {
-                            ILocalSymbol local => local.Type,
-                            IParameterSymbol param => param.Type,
-                            IFieldSymbol field => field.Type,
-                            IPropertySymbol prop => prop.Type,
-                            _ => null
-                        };
-
-                        if (receiverType is null || !IsProtectedType(receiverType, protectedNames))
-                            continue;
-
-                        // Allow assignments inside object initializers for Add/AddRange/AddAsync
-                        if (IsInsideAddInitializer(assignment))
-                            continue;
-
-                        AddViolation(entries, assignment, root.SyntaxTree, solutionDir,
-                            $"property mutation on append-only type {receiverType.Name}");
-                    }
-                }
-
-                // Dedup
-                var deduped = entries
-                    .GroupBy(e => $"{e.File}:{e.Line}:{e.Column}")
-                    .Select(g => g.First())
-                    .ToList();
-
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && deduped.Count > limit.Value)
-                {
-                    totalBeforeLimit = deduped.Count;
-                    deduped = deduped.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults(
-                    "audit-immutable",
-                    typesRaw,
-                    deduped,
-                    format,
-                    entry => entry,
-                    totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("audit-immutable", $"types={typesRaw}", totalBeforeLimit ?? deduped.Count, sw.ElapsedMilliseconds);
-            }
-        });
+        AuditRuleRunner.SetAction(command, solutionOption, formatOption, limitOption,
+            parseResult => new Rule(parseResult.GetValue(typesOption)!));
 
         return command;
+    }
+
+    private sealed class Rule(string typesRaw) : IAuditRule
+    {
+        private readonly HashSet<string> _protectedNames = typesRaw
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.Ordinal);
+
+        public string Command => "audit-immutable";
+        public string Subject => typesRaw;
+        public string TelemetryArgs => $"types={typesRaw}";
+        public bool OnePerLocation => true;
+
+        public void Check(SolutionDocument document, string solutionDir, List<ResultEntry> findings, CancellationToken ct)
+        {
+            void Report(SyntaxNode node, string description) =>
+                findings.Add(AuditRuleRunner.SourceLineFinding(node, solutionDir, description));
+
+            // 1. Check invocations for DbSet<T>.Remove/RemoveRange/Update/ExecuteUpdate/ExecuteDelete
+            foreach (var invocation in document.Root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            {
+                if (invocation.Expression is not MemberAccessExpressionSyntax memberAccess)
+                    continue;
+
+                var methodName = memberAccess.Name.Identifier.Text;
+
+                // Bulk writes can be called on IQueryable chains, so check the root of the chain.
+                ExpressionSyntax receiver;
+                if (WriteVocabulary.IsAuditImmutableMutationName(methodName))
+                    receiver = memberAccess.Expression;
+                else if (WriteVocabulary.IsBulkWrite(methodName))
+                    receiver = GetChainRoot(memberAccess);
+                else
+                    continue;
+
+                var receiverType = document.Model.GetTypeInfo(receiver, ct).Type;
+                if (IsProtectedDbSet(receiverType, _protectedNames))
+                    Report(invocation, $"{methodName} on append-only type {GetDbSetEntityTypeName(receiverType)}");
+            }
+
+            // 2. Check property assignments on protected types
+            foreach (var assignment in document.Root.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+            {
+                if (assignment.Left is not MemberAccessExpressionSyntax memberAccess)
+                    continue;
+
+                var receiverSymbol = document.Model.GetSymbolInfo(memberAccess.Expression, ct).Symbol;
+                ITypeSymbol? receiverType = receiverSymbol switch
+                {
+                    ILocalSymbol local => local.Type,
+                    IParameterSymbol param => param.Type,
+                    IFieldSymbol field => field.Type,
+                    IPropertySymbol prop => prop.Type,
+                    _ => null
+                };
+
+                if (receiverType is null || !IsProtectedType(receiverType, _protectedNames))
+                    continue;
+
+                // Allow assignments inside object initializers for Add/AddRange/AddAsync
+                if (IsInsideAddInitializer(assignment))
+                    continue;
+
+                Report(assignment, $"property mutation on append-only type {receiverType.Name}");
+            }
+        }
     }
 
     private static bool IsProtectedType(ITypeSymbol type, HashSet<string> protectedNames)
@@ -196,7 +147,7 @@ public static class AuditImmutableCommand
                     && argList.Parent is InvocationExpressionSyntax inv)
                 {
                     var name = GetMethodNameFromInvocation(inv);
-                    if (name is "Add" or "AddRange" or "AddAsync")
+                    if (WriteVocabulary.IsAuditImmutableInsertName(name))
                         return true;
                 }
 
@@ -205,7 +156,7 @@ public static class AuditImmutableCommand
                     && argList2.Parent is InvocationExpressionSyntax inv2)
                 {
                     var name = GetMethodNameFromInvocation(inv2);
-                    if (name is "Add" or "AddRange" or "AddAsync")
+                    if (WriteVocabulary.IsAuditImmutableInsertName(name))
                         return true;
                 }
             }
@@ -220,7 +171,7 @@ public static class AuditImmutableCommand
                     && argListSyntax.Parent is InvocationExpressionSyntax invSyntax)
                 {
                     var name = GetMethodNameFromInvocation(invSyntax);
-                    if (name is "Add" or "AddRange" or "AddAsync")
+                    if (WriteVocabulary.IsAuditImmutableInsertName(name))
                         return true;
                 }
             }
@@ -238,23 +189,5 @@ public static class AuditImmutableCommand
             IdentifierNameSyntax id => id.Identifier.Text,
             _ => ""
         };
-    }
-
-    private static void AddViolation(
-        List<ResultEntry> entries,
-        SyntaxNode node,
-        SyntaxTree tree,
-        string solutionDir,
-        string description)
-    {
-        var location = node.GetLocation();
-        var lineSpan = location.GetLineSpan();
-        var filePath = LocationHelper.NormalizePath(lineSpan.Path, solutionDir);
-        var line = lineSpan.StartLinePosition.Line + 1;
-        var column = lineSpan.StartLinePosition.Character + 1;
-        var text = tree.GetText();
-        var sourceLine = text.Lines[lineSpan.StartLinePosition.Line].ToString().Trim();
-
-        entries.Add(new ResultEntry(filePath, line, column, $"{sourceLine} -- {description}", ""));
     }
 }
