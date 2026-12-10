@@ -98,9 +98,16 @@ public static class BoundaryInput
     {
         if (!visiting.Add(m)) return true;
         if (m.IsAsync || m.DeclaringSyntaxReferences is not [var reference]) return false;
-        if (reference.GetSyntax() is not MethodDeclarationSyntax syntax) return false;
-        if (m.ReturnsVoid) return syntax.Body is { Statements.Count: 0 };
-        SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody;
+        var syntax = reference.GetSyntax();
+        if (m.ReturnsVoid) return syntax is MethodDeclarationSyntax { Body.Statements.Count: 0 };
+        SyntaxNode? body = syntax switch
+        {
+            MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
+            AccessorDeclarationSyntax accessor => (SyntaxNode?)accessor.Body ?? accessor.ExpressionBody,
+            ArrowExpressionClauseSyntax arrow => arrow,
+            PropertyDeclarationSyntax prop => prop.ExpressionBody,
+            _ => null
+        };
         if (body is null) return false;
         if ((m.ContainingAssembly as ISourceAssemblySymbol)?.Compilation is not { } compilation
             || !compilation.ContainsSyntaxTree(syntax.SyntaxTree))
@@ -126,6 +133,16 @@ public static class BoundaryInput
                     return false;
                 case BaseObjectCreationExpressionSyntax oc when !IsInertCall(model.GetSymbolInfo(oc).Symbol as IMethodSymbol, owner, visiting):
                     return false;
+                case IdentifierNameSyntax id when id.Parent is not MemberAccessExpressionSyntax { Name: var n } || n != id:
+                    if (model.GetSymbolInfo(id).Symbol is IPropertySymbol { GetMethod: { IsImplicitlyDeclared: false } getter }
+                        && !IsInertCall(getter, owner, visiting))
+                        return false;
+                    break;
+                case MemberAccessExpressionSyntax ma:
+                    if (model.GetSymbolInfo(ma).Symbol is IPropertySymbol { GetMethod: { IsImplicitlyDeclared: false } getter2 }
+                        && !IsInertCall(getter2, owner, visiting))
+                        return false;
+                    break;
             }
         }
         return true;

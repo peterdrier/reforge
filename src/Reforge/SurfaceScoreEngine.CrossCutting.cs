@@ -259,8 +259,7 @@ public sealed partial class SurfaceScoreEngine
         ParenthesizedExpressionSyntax p => IsConstantValue(p.Expression, model),
         CastExpressionSyntax c => IsConstantValue(c.Expression, model),
         PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } n => IsConstantValue(n.Operand, model),
-        BaseObjectCreationExpressionSyntax oc => oc.Initializer is null
-            && (oc.ArgumentList?.Arguments.All(a => IsConstantValue(a.Expression, model)) ?? true),
+        BaseObjectCreationExpressionSyntax oc => IsConstantConstruction(oc, model),
         InvocationExpressionSyntax inv => model.GetSymbolInfo(inv).Symbol is IMethodSymbol { IsStatic: true, Name: "Empty" or "FromResult" } m
             && !m.Locations.Any(l => l.IsInSource)
             && inv.ArgumentList.Arguments.All(a => IsConstantValue(a.Expression, model)),
@@ -273,6 +272,29 @@ public sealed partial class SurfaceScoreEngine
         },
         _ => false
     };
+
+    /// <summary>
+    /// Whether <c>new T(...)</c> constructs a known inert value (primitive/value type in
+    /// <c>System</c>, <c>object</c>, empty standard collection, or a pure parameterless source DTO)
+    /// rather than an effectful external type such as <c>FileStream</c>.
+    /// </summary>
+    private static bool IsConstantConstruction(BaseObjectCreationExpressionSyntax oc, SemanticModel model)
+    {
+        if (oc.Initializer is not null) return false;
+        var args = oc.ArgumentList?.Arguments;
+        if (args is not null && !args.Value.All(a => IsConstantValue(a.Expression, model))) return false;
+        if (model.GetTypeInfo(oc).Type is not INamedTypeSymbol type) return false;
+
+        if (type.SpecialType == SpecialType.System_Object) return true;
+        var ns = type.ContainingNamespace?.ToDisplayString();
+        if (type.IsValueType && ns == "System" && !type.Locations.Any(l => l.IsInSource))
+            return true;
+        if (ns == "System.Collections.Generic" && (args is null || args.Value.Count == 0))
+            return true;
+        if (type.Locations.Any(l => l.IsInSource) && (args is null || args.Value.Count == 0))
+            return type.InstanceConstructors.All(c => c.Parameters.Length > 0 || c.IsImplicitlyDeclared);
+        return false;
+    }
 
     /// <summary>Whether any production syntax outside the type's own declaration names it: a construction, a registration, a base list, a <c>typeof</c>.</summary>
     private static bool IsNamedOutsideItself(INamedTypeSymbol cls, IReadOnlyList<Compilation> production)

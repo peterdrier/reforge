@@ -437,4 +437,48 @@ public class AntiGamingRegressionTests
 
         Assert.Empty(report.Entries("oneImplementationInterface"));
     }
+
+    [Fact]
+    public async Task ImplementationWithEffectfulConstructorReturn_IsNotDiscardedAsStub()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System.IO;
+            namespace App.Core;
+            public interface IStreamOpener { Stream Open(); }
+            public sealed class MemoryOpener : IStreamOpener { public Stream Open() => new MemoryStream(); }
+            public sealed class FileOpener : IStreamOpener { public Stream Open() => new FileStream("data.bin", FileMode.Open); }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Empty(report.Entries("oneImplementationInterface"));
+    }
+
+    [Fact]
+    public async Task ParameterBag_DelegatingValidationToThrowingPropertyGetter_IsNotCharged()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            namespace App.Core;
+            public sealed record BookingInput(int CamperId, int CabinId, DateOnly Arrives, DateOnly Departs)
+            {
+                private int ValidatedId => CamperId > 0 ? CamperId : throw new ArgumentException();
+                public int Validate() => ValidatedId;
+            }
+            public sealed class BookingService
+            {
+                public int Book(BookingInput input) => input.Validate();
+            }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Empty(report.Entries("parameterBagInput"));
+    }
 }
