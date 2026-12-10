@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 
@@ -14,73 +13,42 @@ public static class CallersCommand
 
         command.SetAction(async (parseResult, cancellationToken) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(methodArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("callers", parseResult.GetValue(solutionOption), symbolQuery, format,
+                async (solution, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("callers", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("callers", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    if (symbol is not IMethodSymbol methodSymbol)
+                    {
+                        OutputFormatter.WriteMessage("callers",
+                            $"Symbol '{symbolQuery}' is not a method (it is a {symbol.Kind}).", format);
+                        return 0;
+                    }
 
-                if (symbols.Count > 1)
-                {
-                    var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
-                    OutputFormatter.WriteMessage("callers",
-                        $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                    sw.Stop();
-                    Telemetry.Log("callers", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    var callers = await SymbolFinder.FindCallersAsync(methodSymbol, solution, cancellationToken);
+                    var callerLocations = callers
+                        .SelectMany(c => c.Locations.Select(loc => (c.CallingSymbol, Location: loc)))
+                        .ToList();
 
-                var symbol = symbols[0];
-                if (symbol is not IMethodSymbol methodSymbol)
-                {
-                    OutputFormatter.WriteMessage("callers",
-                        $"Symbol '{symbolQuery}' is not a method (it is a {symbol.Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("callers", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && callerLocations.Count > limit.Value)
+                    {
+                        totalBeforeLimit = callerLocations.Count;
+                        callerLocations = callerLocations.Take(limit.Value).ToList();
+                    }
 
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
+                    OutputFormatter.WriteResults(
+                        "callers",
+                        methodSymbol.ToDisplayString(),
+                        callerLocations,
+                        format,
+                        entry => LocationHelper.ToResultEntry(entry.Location, entry.CallingSymbol, solutionDir),
+                        totalBeforeLimit);
 
-                var callers = await SymbolFinder.FindCallersAsync(methodSymbol, solution, cancellationToken);
-                var callerLocations = callers
-                    .SelectMany(c => c.Locations.Select(loc => (c.CallingSymbol, Location: loc)))
-                    .ToList();
-
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && callerLocations.Count > limit.Value)
-                {
-                    totalBeforeLimit = callerLocations.Count;
-                    callerLocations = callerLocations.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults(
-                    "callers",
-                    methodSymbol.ToDisplayString(),
-                    callerLocations,
-                    format,
-                    entry => LocationHelper.ToResultEntry(entry.Location, entry.CallingSymbol, solutionDir),
-                    totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("callers", symbolQuery, totalBeforeLimit ?? callerLocations.Count, sw.ElapsedMilliseconds);
-            }
+                    return totalBeforeLimit ?? callerLocations.Count;
+                });
         });
 
         return command;

@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
@@ -41,107 +40,74 @@ public static class AuditDownstreamCommand
 
         command.SetAction(async (parseResult, ct) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(typeArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("audit-downstream", parseResult.GetValue(solutionOption), symbolQuery, format,
+                async (solution, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("audit-downstream", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("audit-downstream", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                if (symbols.Count > 1)
-                {
-                    var types = symbols.OfType<INamedTypeSymbol>().Where(t => t.TypeKind == TypeKind.Class).ToList();
-                    if (types.Count == 1)
-                        symbols = [types[0]];
-                    else
+                    if (symbol is not INamedTypeSymbol typeSymbol || typeSymbol.TypeKind != TypeKind.Class)
                     {
-                        var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
                         OutputFormatter.WriteMessage("audit-downstream",
-                            $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                        sw.Stop();
-                        Telemetry.Log("audit-downstream", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                        return;
+                            $"audit-downstream only supports classes (got '{symbol.ToDisplayString()}', kind {symbol.Kind}).", format);
+                        return 0;
                     }
-                }
 
-                if (symbols[0] is not INamedTypeSymbol typeSymbol || typeSymbol.TypeKind != TypeKind.Class)
-                {
-                    OutputFormatter.WriteMessage("audit-downstream",
-                        $"audit-downstream only supports classes (got '{symbols[0].ToDisplayString()}', kind {symbols[0].Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("audit-downstream", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    var instanceMembers = CollectInstanceMembers(typeSymbol);
 
-                var instanceMembers = CollectInstanceMembers(typeSymbol);
-
-                var methods = typeSymbol.GetMembers()
-                    .OfType<IMethodSymbol>()
-                    .Where(m => !m.IsImplicitlyDeclared)
-                    .Where(m => m.MethodKind == MethodKind.Ordinary)
-                    .Where(m => m.AssociatedSymbol is null)
-                    .Where(m => m.Locations.Any(l => l.IsInSource))
-                    .ToList();
-
-                var helperTraceCache = new Dictionary<IMethodSymbol, MethodTrace>(SymbolEqualityComparer.Default);
-                var repoBodyCache = new Dictionary<IMethodSymbol, RepoBodyResult>(SymbolEqualityComparer.Default);
-                var reports = new List<MethodDownstreamReport>();
-                foreach (var method in methods)
-                {
-                    var trace = await GetMethodTraceAsync(method, solution, instanceMembers, helperTraceCache, repoBodyCache, ct);
-
-                    // A DbSet that's been written to in any branch shouldn't also be listed as a read.
-                    var writeTables = trace.DbSetWrites.Select(w => w.Table).ToHashSet(StringComparer.Ordinal);
-                    var reads = trace.DbSetReads
-                        .Where(r => !writeTables.Contains(r.Table))
-                        .OrderBy(r => r.Table, StringComparer.Ordinal)
-                        .ThenBy(r => r.Via ?? "", StringComparer.Ordinal)
-                        .ToList();
-                    var writes = trace.DbSetWrites
-                        .OrderBy(w => w.Table, StringComparer.Ordinal)
-                        .ThenBy(w => w.Via ?? "", StringComparer.Ordinal)
+                    var methods = typeSymbol.GetMembers()
+                        .OfType<IMethodSymbol>()
+                        .Where(m => !m.IsImplicitlyDeclared)
+                        .Where(m => m.MethodKind == MethodKind.Ordinary)
+                        .Where(m => m.AssociatedSymbol is null)
+                        .Where(m => m.Locations.Any(l => l.IsInSource))
                         .ToList();
 
-                    reports.Add(new MethodDownstreamReport(
-                        method,
-                        trace.Calls.OrderBy(s => s, StringComparer.Ordinal).ToList(),
-                        reads,
-                        writes,
-                        trace.External.OrderBy(s => s, StringComparer.Ordinal).ToList(),
-                        trace.UntracedRepoCalls.OrderBy(s => s, StringComparer.Ordinal).ToList()));
-                }
+                    var helperTraceCache = new Dictionary<IMethodSymbol, MethodTrace>(SymbolEqualityComparer.Default);
+                    var repoBodyCache = new Dictionary<IMethodSymbol, RepoBodyResult>(SymbolEqualityComparer.Default);
+                    var reports = new List<MethodDownstreamReport>();
+                    foreach (var method in methods)
+                    {
+                        var trace = await GetMethodTraceAsync(method, solution, instanceMembers, helperTraceCache, repoBodyCache, ct);
 
-                int total = reports.Count;
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && reports.Count > limit.Value)
-                {
-                    totalBeforeLimit = reports.Count;
-                    reports = reports.Take(limit.Value).ToList();
-                }
+                        // A DbSet that's been written to in any branch shouldn't also be listed as a read.
+                        var writeTables = trace.DbSetWrites.Select(w => w.Table).ToHashSet(StringComparer.Ordinal);
+                        var reads = trace.DbSetReads
+                            .Where(r => !writeTables.Contains(r.Table))
+                            .OrderBy(r => r.Table, StringComparer.Ordinal)
+                            .ThenBy(r => r.Via ?? "", StringComparer.Ordinal)
+                            .ToList();
+                        var writes = trace.DbSetWrites
+                            .OrderBy(w => w.Table, StringComparer.Ordinal)
+                            .ThenBy(w => w.Via ?? "", StringComparer.Ordinal)
+                            .ToList();
 
-                if (format == OutputFormat.Json)
-                    WriteJson(typeSymbol, reports, totalBeforeLimit);
-                else
-                    WriteCompact(typeSymbol, reports, totalBeforeLimit);
+                        reports.Add(new MethodDownstreamReport(
+                            method,
+                            trace.Calls.OrderBy(s => s, StringComparer.Ordinal).ToList(),
+                            reads,
+                            writes,
+                            trace.External.OrderBy(s => s, StringComparer.Ordinal).ToList(),
+                            trace.UntracedRepoCalls.OrderBy(s => s, StringComparer.Ordinal).ToList()));
+                    }
 
-                sw.Stop();
-                Telemetry.Log("audit-downstream", symbolQuery, totalBeforeLimit ?? total, sw.ElapsedMilliseconds);
-            }
+                    int total = reports.Count;
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && reports.Count > limit.Value)
+                    {
+                        totalBeforeLimit = reports.Count;
+                        reports = reports.Take(limit.Value).ToList();
+                    }
+
+                    if (format == OutputFormat.Json)
+                        WriteJson(typeSymbol, reports, totalBeforeLimit);
+                    else
+                        WriteCompact(typeSymbol, reports, totalBeforeLimit);
+
+                    return totalBeforeLimit ?? total;
+                },
+                prefer: s => s is INamedTypeSymbol { TypeKind: TypeKind.Class });
         });
 
         return command;

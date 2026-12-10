@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
@@ -32,161 +31,125 @@ public static class AuditSurfaceCommand
 
         command.SetAction(async (parseResult, ct) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(typeArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("audit-surface", parseResult.GetValue(solutionOption), symbolQuery, format,
+                async (solution, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("audit-surface", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("audit-surface", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                if (symbols.Count > 1)
-                {
-                    var types = symbols.OfType<INamedTypeSymbol>().ToList();
-                    if (types.Count == 1)
-                        symbols = [types[0]];
-                    else
+                    if (symbol is not INamedTypeSymbol typeSymbol)
                     {
-                        var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
                         OutputFormatter.WriteMessage("audit-surface",
-                            $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                        sw.Stop();
-                        Telemetry.Log("audit-surface", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                        return;
+                            $"Symbol '{symbolQuery}' is not a type (it is a {symbol.Kind}).", format);
+                        return 0;
                     }
-                }
 
-                if (symbols[0] is not INamedTypeSymbol typeSymbol)
-                {
-                    OutputFormatter.WriteMessage("audit-surface",
-                        $"Symbol '{symbolQuery}' is not a type (it is a {symbols[0].Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("audit-surface", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    var isInterface = typeSymbol.TypeKind == TypeKind.Interface;
+                    var isClass = typeSymbol.TypeKind == TypeKind.Class;
 
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var isInterface = typeSymbol.TypeKind == TypeKind.Interface;
-                var isClass = typeSymbol.TypeKind == TypeKind.Class;
+                    if (!isInterface && !isClass)
+                    {
+                        OutputFormatter.WriteMessage("audit-surface",
+                            $"audit-surface only supports interfaces and classes (got {typeSymbol.TypeKind}).", format);
+                        return 0;
+                    }
 
-                if (!isInterface && !isClass)
-                {
-                    OutputFormatter.WriteMessage("audit-surface",
-                        $"audit-surface only supports interfaces and classes (got {typeSymbol.TypeKind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("audit-surface", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    // Find implementations for interface targets (used to display in the header
+                    // and to merge concrete-call sites into per-method caller counts).
+                    List<INamedTypeSymbol> implementations = [];
+                    if (isInterface)
+                    {
+                        var impls = await SymbolFinder.FindImplementationsAsync(typeSymbol, solution, cancellationToken: ct);
+                        implementations = impls
+                            .OfType<INamedTypeSymbol>()
+                            .Where(t => t.Locations.Any(l => l.IsInSource))
+                            .GroupBy(t => t.ToDisplayString())
+                            .Select(g => g.First())
+                            .OrderBy(t => t.Name, StringComparer.Ordinal)
+                            .ToList();
+                    }
 
-                // Find implementations for interface targets (used to display in the header
-                // and to merge concrete-call sites into per-method caller counts).
-                List<INamedTypeSymbol> implementations = [];
-                if (isInterface)
-                {
-                    var impls = await SymbolFinder.FindImplementationsAsync(typeSymbol, solution, cancellationToken: ct);
-                    implementations = impls
-                        .OfType<INamedTypeSymbol>()
-                        .Where(t => t.Locations.Any(l => l.IsInSource))
-                        .GroupBy(t => t.ToDisplayString())
-                        .Select(g => g.First())
-                        .OrderBy(t => t.Name, StringComparer.Ordinal)
+                    // Collect ordinary methods declared on this type (skip property accessors,
+                    // ctors, finalizers, operators, implicitly-declared members).
+                    var methods = typeSymbol.GetMembers()
+                        .OfType<IMethodSymbol>()
+                        .Where(m => !m.IsImplicitlyDeclared)
+                        .Where(m => m.MethodKind == MethodKind.Ordinary)
+                        .Where(m => m.AssociatedSymbol is null)
+                        .Where(m => m.Locations.Any(l => l.IsInSource))
                         .ToList();
-                }
 
-                // Collect ordinary methods declared on this type (skip property accessors,
-                // ctors, finalizers, operators, implicitly-declared members).
-                var methods = typeSymbol.GetMembers()
-                    .OfType<IMethodSymbol>()
-                    .Where(m => !m.IsImplicitlyDeclared)
-                    .Where(m => m.MethodKind == MethodKind.Ordinary)
-                    .Where(m => m.AssociatedSymbol is null)
-                    .Where(m => m.Locations.Any(l => l.IsInSource))
-                    .ToList();
-
-                // Cache compilations per project so per-method body classification can use the
-                // semantic model to resolve receiver types accurately.
-                var compilations = new Dictionary<ProjectId, Compilation?>();
-                async Task<SemanticModel?> GetSemanticModelAsync(SyntaxTree tree)
-                {
-                    var project = solution.Projects.FirstOrDefault(p => p.Documents.Any(d => d.FilePath == tree.FilePath));
-                    if (project is null) return null;
-                    if (!compilations.TryGetValue(project.Id, out var comp))
+                    // Cache compilations per project so per-method body classification can use the
+                    // semantic model to resolve receiver types accurately.
+                    var compilations = new Dictionary<ProjectId, Compilation?>();
+                    async Task<SemanticModel?> GetSemanticModelAsync(SyntaxTree tree)
                     {
-                        comp = await project.GetCompilationAsync(ct);
-                        compilations[project.Id] = comp;
-                    }
-                    return comp?.GetSemanticModel(tree);
-                }
-
-                // Issue #7: receiver-kind classification needs the class's instance fields/props.
-                var instanceMembers = isClass
-                    ? AuditDownstreamCommand.CollectInstanceMembers(typeSymbol)
-                    : new Dictionary<string, ITypeSymbol>(StringComparer.Ordinal);
-
-                var reports = new List<MethodSurfaceReport>();
-                foreach (var method in methods)
-                {
-                    var callerLocations = await CollectCallerLocationsAsync(method, solution, ct);
-
-                    var prod = new List<ResultEntry>();
-                    var tests = new List<ResultEntry>();
-                    foreach (var (loc, callingSymbol) in callerLocations)
-                    {
-                        var entry = LocationHelper.ToResultEntry(loc, callingSymbol, solutionDir);
-                        if (IsTestPath(loc.GetLineSpan().Path))
-                            tests.Add(entry);
-                        else
-                            prod.Add(entry);
+                        var project = solution.Projects.FirstOrDefault(p => p.Documents.Any(d => d.FilePath == tree.FilePath));
+                        if (project is null) return null;
+                        if (!compilations.TryGetValue(project.Id, out var comp))
+                        {
+                            comp = await project.GetCompilationAsync(ct);
+                            compilations[project.Id] = comp;
+                        }
+                        return comp?.GetSemanticModel(tree);
                     }
 
-                    string? bodyShape = null;
-                    string? bodyHint = null;
-                    if (isClass)
+                    // Issue #7: receiver-kind classification needs the class's instance fields/props.
+                    var instanceMembers = isClass
+                        ? AuditDownstreamCommand.CollectInstanceMembers(typeSymbol)
+                        : new Dictionary<string, ITypeSymbol>(StringComparer.Ordinal);
+
+                    var reports = new List<MethodSurfaceReport>();
+                    foreach (var method in methods)
                     {
-                        var declRef = method.DeclaringSyntaxReferences.FirstOrDefault();
-                        var sem = declRef is null ? null : await GetSemanticModelAsync(declRef.SyntaxTree);
-                        (bodyShape, bodyHint) = ClassifyBodyShape(method, sem, instanceMembers);
+                        var callerLocations = await CollectCallerLocationsAsync(method, solution, ct);
+
+                        var prod = new List<ResultEntry>();
+                        var tests = new List<ResultEntry>();
+                        foreach (var (loc, callingSymbol) in callerLocations)
+                        {
+                            var entry = LocationHelper.ToResultEntry(loc, callingSymbol, solutionDir);
+                            if (IsTestPath(loc.GetLineSpan().Path))
+                                tests.Add(entry);
+                            else
+                                prod.Add(entry);
+                        }
+
+                        string? bodyShape = null;
+                        string? bodyHint = null;
+                        if (isClass)
+                        {
+                            var declRef = method.DeclaringSyntaxReferences.FirstOrDefault();
+                            var sem = declRef is null ? null : await GetSemanticModelAsync(declRef.SyntaxTree);
+                            (bodyShape, bodyHint) = ClassifyBodyShape(method, sem, instanceMembers);
+                        }
+
+                        reports.Add(new MethodSurfaceReport(
+                            method,
+                            FormatSignature(method),
+                            prod,
+                            tests,
+                            bodyShape,
+                            bodyHint));
                     }
 
-                    reports.Add(new MethodSurfaceReport(
-                        method,
-                        FormatSignature(method),
-                        prod,
-                        tests,
-                        bodyShape,
-                        bodyHint));
-                }
+                    int total = reports.Count;
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && reports.Count > limit.Value)
+                    {
+                        totalBeforeLimit = reports.Count;
+                        reports = reports.Take(limit.Value).ToList();
+                    }
 
-                int total = reports.Count;
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && reports.Count > limit.Value)
-                {
-                    totalBeforeLimit = reports.Count;
-                    reports = reports.Take(limit.Value).ToList();
-                }
+                    if (format == OutputFormat.Json)
+                        WriteJson(typeSymbol, isInterface, implementations, reports, totalBeforeLimit);
+                    else
+                        WriteCompact(typeSymbol, isInterface, implementations, reports, totalBeforeLimit);
 
-                if (format == OutputFormat.Json)
-                    WriteJson(typeSymbol, isInterface, implementations, reports, totalBeforeLimit);
-                else
-                    WriteCompact(typeSymbol, isInterface, implementations, reports, totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("audit-surface", symbolQuery, totalBeforeLimit ?? total, sw.ElapsedMilliseconds);
-            }
+                    return totalBeforeLimit ?? total;
+                },
+                prefer: s => s is INamedTypeSymbol);
         });
 
         return command;
