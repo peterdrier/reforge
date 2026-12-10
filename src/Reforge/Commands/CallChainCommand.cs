@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 
@@ -24,73 +23,43 @@ public static class CallChainCommand
 
         command.SetAction(async (parseResult, cancellationToken) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(methodArg)!;
             var maxDepth = parseResult.GetValue(depthOption);
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("call-chain", parseResult.GetValue(solutionOption), symbolQuery, format,
+                async (solution, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("call-chain", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("call-chain", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                if (symbols.Count > 1)
-                {
-                    var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
-                    OutputFormatter.WriteMessage("call-chain",
-                        $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                    sw.Stop();
-                    Telemetry.Log("call-chain", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                var symbol = symbols[0];
-                if (symbol is not IMethodSymbol methodSymbol)
-                {
-                    OutputFormatter.WriteMessage("call-chain",
-                        $"Symbol '{symbolQuery}' is not a method (it is a {symbol.Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("call-chain", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
-
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var chain = await FindCallChainAsync(methodSymbol, solution, maxDepth, cancellationToken);
-
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && chain.Count > limit.Value)
-                {
-                    totalBeforeLimit = chain.Count;
-                    chain = chain.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults(
-                    "call-chain",
-                    methodSymbol.ToDisplayString(),
-                    chain,
-                    format,
-                    entry => LocationHelper.ToResultEntry(entry.Location, entry.Caller, solutionDir) with
+                    if (symbol is not IMethodSymbol methodSymbol)
                     {
-                        Context = $"[depth {entry.Depth}] {entry.Caller.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}"
-                    },
-                    totalBeforeLimit);
+                        OutputFormatter.WriteMessage("call-chain",
+                            $"Symbol '{symbolQuery}' is not a method (it is a {symbol.Kind}).", format);
+                        return 0;
+                    }
 
-                sw.Stop();
-                Telemetry.Log("call-chain", symbolQuery, totalBeforeLimit ?? chain.Count, sw.ElapsedMilliseconds);
-            }
+                    var chain = await FindCallChainAsync(methodSymbol, solution, maxDepth, cancellationToken);
+
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && chain.Count > limit.Value)
+                    {
+                        totalBeforeLimit = chain.Count;
+                        chain = chain.Take(limit.Value).ToList();
+                    }
+
+                    OutputFormatter.WriteResults(
+                        "call-chain",
+                        methodSymbol.ToDisplayString(),
+                        chain,
+                        format,
+                        entry => LocationHelper.ToResultEntry(entry.Location, entry.Caller, solutionDir) with
+                        {
+                            Context = $"[depth {entry.Depth}] {entry.Caller.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}"
+                        },
+                        totalBeforeLimit);
+
+                    return totalBeforeLimit ?? chain.Count;
+                });
         });
 
         return command;

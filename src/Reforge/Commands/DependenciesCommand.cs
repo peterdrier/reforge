@@ -1,5 +1,4 @@
 using System.CommandLine;
-using System.Diagnostics;
 using Microsoft.CodeAnalysis;
 
 namespace Reforge.Commands;
@@ -13,68 +12,39 @@ public static class DependenciesCommand
 
         command.SetAction(async (parseResult, cancellationToken) =>
         {
-            var sw = Stopwatch.StartNew();
-            var solutionPath = parseResult.GetValue(solutionOption);
             var format = parseResult.GetValue(formatOption);
             var symbolQuery = parseResult.GetValue(symbolArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(solutionPath);
-            using (handle)
-            {
-                var symbols = await SymbolResolver.ResolveAsync(solution, symbolQuery);
-                if (symbols.Count == 0)
+            await SymbolCommandRunner.RunAsync("dependencies", parseResult.GetValue(solutionOption), symbolQuery, format,
+                (_, symbol, solutionDir) =>
                 {
-                    var suggestions = await SymbolResolver.SuggestAsync(solution, symbolQuery);
-                    var msg = suggestions.Count > 0
-                        ? $"Symbol '{symbolQuery}' not found. Did you mean: {string.Join(", ", suggestions)}"
-                        : $"Symbol '{symbolQuery}' not found.";
-                    OutputFormatter.WriteMessage("dependencies", msg, format);
-                    sw.Stop();
-                    Telemetry.Log("dependencies", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    if (symbol is not INamedTypeSymbol typeSymbol)
+                    {
+                        OutputFormatter.WriteMessage("dependencies",
+                            $"'{symbolQuery}' is not a type (it is a {symbol.Kind}).", format);
+                        return Task.FromResult(0);
+                    }
 
-                if (symbols.Count > 1)
-                {
-                    var candidates = string.Join(", ", symbols.Select(s => s.ToDisplayString()));
-                    OutputFormatter.WriteMessage("dependencies",
-                        $"Ambiguous symbol '{symbolQuery}'. Candidates: {candidates}", format);
-                    sw.Stop();
-                    Telemetry.Log("dependencies", $"{symbolQuery} (ambiguous, {symbols.Count} candidates)", 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    var entries = CollectDependencies(typeSymbol, solutionDir);
 
-                if (symbols[0] is not INamedTypeSymbol typeSymbol)
-                {
-                    OutputFormatter.WriteMessage("dependencies",
-                        $"'{symbolQuery}' is not a type (it is a {symbols[0].Kind}).", format);
-                    sw.Stop();
-                    Telemetry.Log("dependencies", symbolQuery, 0, sw.ElapsedMilliseconds);
-                    return;
-                }
+                    int? totalBeforeLimit = null;
+                    if (limit.HasValue && entries.Count > limit.Value)
+                    {
+                        totalBeforeLimit = entries.Count;
+                        entries = entries.Take(limit.Value).ToList();
+                    }
 
-                var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-                var entries = CollectDependencies(typeSymbol, solutionDir);
+                    OutputFormatter.WriteResults(
+                        "dependencies",
+                        typeSymbol.ToDisplayString(),
+                        entries,
+                        format,
+                        entry => entry,
+                        totalBeforeLimit);
 
-                int? totalBeforeLimit = null;
-                if (limit.HasValue && entries.Count > limit.Value)
-                {
-                    totalBeforeLimit = entries.Count;
-                    entries = entries.Take(limit.Value).ToList();
-                }
-
-                OutputFormatter.WriteResults(
-                    "dependencies",
-                    typeSymbol.ToDisplayString(),
-                    entries,
-                    format,
-                    entry => entry,
-                    totalBeforeLimit);
-
-                sw.Stop();
-                Telemetry.Log("dependencies", symbolQuery, totalBeforeLimit ?? entries.Count, sw.ElapsedMilliseconds);
-            }
+                    return Task.FromResult(totalBeforeLimit ?? entries.Count);
+                });
         });
 
         return command;
