@@ -511,6 +511,27 @@ public sealed class HistoryEndToEndTests : IDisposable
         Assert.Single(Git("worktree", "list", "--porcelain").Split('\n'), l => l.StartsWith("worktree ", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void InspectSolutionLegacy_IgnoresUnrelatedLegacyProjectsOutsideSolution()
+    {
+        var dir = Path.Combine(_root, "legacy-scope");
+        Directory.CreateDirectory(Path.Combine(dir, "SdkApp"));
+        Directory.CreateDirectory(Path.Combine(dir, "LegacySample"));
+        File.WriteAllText(Path.Combine(dir, "SdkApp", "SdkApp.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        File.WriteAllText(Path.Combine(dir, "LegacySample", "LegacySample.csproj"),
+            "<Project ToolsVersion=\"15.0\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"></Project>");
+        File.WriteAllText(Path.Combine(dir, "LegacySample", "packages.config"), "<packages />");
+
+        var sdkSln = Path.Combine(dir, "SdkOnly.slnx");
+        File.WriteAllText(sdkSln, "<Solution><Project Path=\"SdkApp/SdkApp.csproj\" /></Solution>");
+        Assert.Equal((false, false), HistoryRunner.InspectSolutionLegacy(sdkSln, dir));
+
+        var mixedSln = Path.Combine(dir, "Mixed.slnx");
+        File.WriteAllText(mixedSln, "<Solution><Project Path=\"SdkApp/SdkApp.csproj\" /><Project Path=\"LegacySample/LegacySample.csproj\" /></Solution>");
+        Assert.Equal((true, true), HistoryRunner.InspectSolutionLegacy(mixedSln, dir));
+    }
+
     private void Write(string relative, string text) => File.WriteAllText(Path.Combine(Repo, relative), text);
 
     private void Commit(string day, string message)

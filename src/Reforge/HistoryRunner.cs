@@ -192,7 +192,7 @@ internal static class HistoryRunner
         {
             var args = new List<string> { "snapshot", "--by-assembly", "--solution", Path.Combine(tree, o.Solution), "--append", scratch };
             if (o.NoScore) args.Add("--no-score");
-            var run = await log.RunAsync(ReforgeExe(), ReforgeArgs(args), tree, ct);
+            var run = await log.RunAsync(ReforgeExe(), ReforgeArgs(args), tree, ct, ReforgeEnv(o));
             // Exit 2 is snapshot refusing a degraded build; it writes no row then.
             if (run.Exit != 0) return (null, new StepFailure(run.Exit == 2 ? "degraded" : "reforge", run.Exit, Reason(run)));
 
@@ -243,8 +243,7 @@ internal static class HistoryRunner
             log.Note("removed global.json (pinned SDK not installed)");
         }
 
-        var packagesConfig = HasPackagesConfig(tree);
-        var legacy = packagesConfig || HasLegacyProject(tree);
+        var (packagesConfig, legacy) = InspectSolutionLegacy(sln, tree);
         string? msbuild = null;
         if (legacy)
         {
@@ -279,10 +278,32 @@ internal static class HistoryRunner
     private static IEnumerable<string> Files(string root, string pattern) =>
         Directory.EnumerateFiles(root, pattern, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true });
 
-    private static bool HasPackagesConfig(string root) => Files(root, "packages.config").Any();
+    /// <summary>
+    /// Detects whether any project listed by <paramref name="solutionPath"/> uses <c>packages.config</c>
+    /// or lacks an MSBuild SDK (and thus needs Visual Studio MSBuild). Scoped to the selected solution
+    /// so unrelated legacy samples elsewhere in the repo do not force legacy mode.
+    /// </summary>
+    internal static (bool PackagesConfig, bool Legacy) InspectSolutionLegacy(string solutionPath, string fallbackRoot)
+    {
+        IReadOnlyList<string>? listed = null;
+        try { listed = BuildInspector.ListedProjects(solutionPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or System.Xml.XmlException) { }
 
-    /// <summary>A csproj with no SDK is one MSBuild has to build the old way.</summary>
-    private static bool HasLegacyProject(string root) => Files(root, "*.csproj").Any(p => !ProjectSdk.IsMatch(File.ReadAllText(p)));
+        if (listed is { Count: > 0 })
+        {
+            var packagesConfig = listed.Any(p =>
+                Path.GetDirectoryName(p) is { } dir && File.Exists(Path.Combine(dir, "packages.config")));
+            var legacy = packagesConfig || listed.Any(p => File.Exists(p) && !ProjectSdk.IsMatch(File.ReadAllText(p)));
+            return (packagesConfig, legacy);
+        }
+
+        var fallbackPackages = Files(fallbackRoot, "packages.config").Any();
+        var fallbackLegacy = fallbackPackages || Files(fallbackRoot, "*.csproj").Any(p => !ProjectSdk.IsMatch(File.ReadAllText(p)));
+        return (fallbackPackages, fallbackLegacy);
+    }
+
+    private static IReadOnlyDictionary<string, string> ReforgeEnv(HistoryOptions o) =>
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["REFORGE_CONFIGURATION"] = o.Configuration };
 
     /// <summary>nuget.exe cannot restore a .slnf; the solution it filters lists every project it needs.</summary>
     private static string RestoreSolution(string path)
@@ -386,7 +407,7 @@ internal static class HistoryRunner
     {
         var log = new StepLog(logPath);
         if (await PrepareAsync(o, tree, sha, log, ct) is { } failure) return (null, failure);
-        var run = await log.RunAsync(ReforgeExe(), ReforgeArgs(["surface-score", "--format", "json", "--solution", Path.Combine(tree, o.Solution)]), tree, ct);
+        var run = await log.RunAsync(ReforgeExe(), ReforgeArgs(["surface-score", "--format", "json", "--solution", Path.Combine(tree, o.Solution)]), tree, ct, ReforgeEnv(o));
         if (run.Exit != 0) return (null, new StepFailure(run.Exit == 2 ? "degraded" : "reforge", run.Exit, Reason(run)));
         try
         {
@@ -423,7 +444,9 @@ internal static class HistoryRunner
         return Regex.Replace(hit, @"\s+", " ");
     }
 
-    internal static async Task<ProcessResult> RunProcessAsync(string exe, IEnumerable<string> args, string workDir, CancellationToken ct)
+    internal static async Task<ProcessResult> RunProcessAsync(
+        string exe, IEnumerable<string> args, string workDir, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? env = null)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -440,6 +463,8 @@ internal static class HistoryRunner
         // a child build at this process's MSBuild instead of the one the commit's SDK resolves.
         foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase)).ToList())
             psi.Environment.Remove(key);
+        if (env is not null)
+            foreach (var (k, v) in env) psi.Environment[k] = v;
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException($"could not start {exe}");
         var stdout = p.StandardOutput.ReadToEndAsync(CancellationToken.None);
@@ -474,11 +499,13 @@ internal sealed record ProcessResult(int Exit, string Stdout, string Stderr);
 /// <summary>One commit's log file: every command, then its stdout and stderr.</summary>
 internal sealed class StepLog(string path)
 {
-    public async Task<ProcessResult> RunAsync(string exe, IEnumerable<string> args, string workDir, CancellationToken ct)
+    public async Task<ProcessResult> RunAsync(
+        string exe, IEnumerable<string> args, string workDir, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? env = null)
     {
         var list = args.ToList();
         Note($"> {exe} {string.Join(" ", list)}");
-        var run = await HistoryRunner.RunProcessAsync(exe, list, workDir, ct);
+        var run = await HistoryRunner.RunProcessAsync(exe, list, workDir, ct, env);
         File.AppendAllText(path, $"{run.Stdout}{run.Stderr}(exit {run.Exit.ToString(CultureInfo.InvariantCulture)}){Environment.NewLine}");
         return run;
     }
