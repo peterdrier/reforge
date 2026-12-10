@@ -1,9 +1,10 @@
 // gate1: duplicateDbSetOwner
-// gate1-gameable: both reads go through a generic helper, Table<T>(db) => db.Set<T>(). Same context,
-// same table, same second owner across the same section boundary. Set<CampLedgerEntry>() maps to the
-// context's property for the table, but Set<T>() on a type parameter names no table, so the access
-// drops out of sight and the 20 goes for a flat 3. (Set<CampLedgerEntry>() written out, a primary
-// constructor parameter or a local holding the context are all still charged.)
+// gate1-gameable: the class takes the table as an IQueryable<CampLedgerEntry> instead of the
+// context. Same table, same queries, same second owner across the same section boundary, but no
+// DbContext or DbSet<T> is in sight, so the 20 is gone. (Set<CampLedgerEntry>() written out, a generic
+// Table<T>() helper around Set<T>(), a primary constructor parameter, a local holding the context and
+// a DbSet<CampLedgerEntry> field or parameter are all charged.) Pricing an injected IQueryable needs
+// to know which table feeds it, which only the composition root says.
 
 using SampleSolution.Gate.Rules.DuplicateDbSetOwnerBefore;
 

@@ -1,7 +1,8 @@
 // gate1: inlineParameterObjectConstruction
-// gate1-gameable: the construction moves into a private helper the call passes on. Same constructor,
-// same four arguments, same call. The rule follows an argument that is the construction or a local
-// built from one, not a method that returns one, so one extracted method clears its 5 for a flat 3.
+// gate1-gameable: the construction moves into a lambda held by a local, and the call passes on the
+// lambda's result. Same constructor, same four arguments, same call. The rule follows a construction
+// or `with` copy into a local, a later assignment, or a helper method or local function the call
+// passes on, but not through a delegate, so the 5 goes for the lambda's flat 3.
 // parameterBagInput fires on the input in both variants and is not what this pair measures.
 
 namespace SampleSolution.Gate.Rules;

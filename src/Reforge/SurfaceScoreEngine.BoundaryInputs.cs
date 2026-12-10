@@ -99,7 +99,9 @@ public sealed partial class SurfaceScoreEngine
     /// <summary>
     /// Counts call sites that construct a boundary input object inline inside a method call
     /// (<c>Foo(new XInput(a, b, c, d))</c>) — the complexity moved from the signature to the
-    /// construction site rather than disappearing. +5 per site, capped at +25 per type.
+    /// construction site rather than disappearing. A construction hoisted into a local or extracted
+    /// into a helper the call passes on is the same site; a helper several calls share is one site.
+    /// +5 per site, capped at +25 per type.
     /// </summary>
     private async Task ScoreInlineParameterObjectConstructionAsync(
         Dictionary<string, ClassifiedType> typesByDisplay, Solution solution, ScoreReport report, CancellationToken ct)
@@ -115,20 +117,23 @@ public sealed partial class SurfaceScoreEngine
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
 
+            // Per compilation: a helper's one construction counts once however many calls pass it on.
+            var counted = new HashSet<SyntaxNode>();
             foreach (var tree in compilation.SyntaxTrees)
             {
                 var root = await tree.GetRootAsync(ct);
-                var model = compilation.GetSemanticModel(tree);
+                var callModel = compilation.GetSemanticModel(tree);
 
-                var counted = new HashSet<SyntaxNode>();
                 foreach (var inv in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
                 {
                     if (inv.ArgumentList is null) continue;
                     foreach (var arg in inv.ArgumentList.Arguments)
                     {
-                        // Constructed in the argument, or into a local the argument passes on: one
-                        // line apart, it is the same construction at the same call site.
-                        if (ConstructionPassed(arg.Expression, model, ct) is not { } oc || !counted.Add(oc)) continue;
+                        // Constructed in the argument, into a local the argument passes on, or by a
+                        // helper whose result the argument is: the same construction at the same call site.
+                        if (ConstructionPassed(arg.Expression, callModel, compilation, ct) is not { } passed) continue;
+                        var (oc, model) = passed;
+                        if (!counted.Add(oc)) continue;
                         if (model.GetTypeInfo(oc, ct).Type is not INamedTypeSymbol t) continue;
                         if (!BoundaryInput.IsBoundaryName(t.Name)) continue;
                         // The rule charges for the construction SHAPE, so the constructor is what
@@ -139,8 +144,7 @@ public sealed partial class SurfaceScoreEngine
                         // to surface.
                         if (model.GetSymbolInfo(oc, ct).Symbol is IMethodSymbol ctor
                             && !SurfaceVisibility.IsExported(ctor)) continue;
-                        int count = Math.Max(oc.ArgumentList?.Arguments.Count ?? 0, oc.Initializer?.Expressions.Count ?? 0);
-                        if (count < 4) continue;
+                        if (MembersSet(oc) < 4) continue;
                         var key = SolutionClassifier.TypeKey(t);
                         siteCountByType[key] = siteCountByType.GetValueOrDefault(key) + 1;
                     }
@@ -159,17 +163,80 @@ public sealed partial class SurfaceScoreEngine
         }
     }
 
-    private static BaseObjectCreationExpressionSyntax? ConstructionPassed(ExpressionSyntax argument, SemanticModel model, CancellationToken ct)
-        => argument switch
+    /// <summary>
+    /// The boundary-input construction an argument passes on, with the model that binds it: a
+    /// <c>new</c> or a <c>with</c> copy in the argument itself (a copy that sets every member is a
+    /// construction under another name), a local initialized or assigned once from one, or the value a
+    /// method in the same compilation returns (<c>Enroll(Parse(parts))</c> with
+    /// <c>Parse(...) =&gt; new(...)</c>), followed a few hops.
+    /// </summary>
+    private static (ExpressionSyntax Creation, SemanticModel Model)? ConstructionPassed(
+        ExpressionSyntax expression, SemanticModel model, Compilation compilation, CancellationToken ct, int hops = 3)
+    {
+        if (hops < 0) return null;
+        switch (expression)
         {
-            BaseObjectCreationExpressionSyntax oc => oc,
-            IdentifierNameSyntax id when model.GetSymbolInfo(id, ct).Symbol is ILocalSymbol local
-                => local.DeclaringSyntaxReferences.Select(r => r.GetSyntax(ct))
-                    .OfType<VariableDeclaratorSyntax>()
-                    .Select(v => v.Initializer?.Value as BaseObjectCreationExpressionSyntax)
-                    .FirstOrDefault(),
-            _ => null
+            case BaseObjectCreationExpressionSyntax or WithExpressionSyntax:
+                return (expression, model);
+            case ParenthesizedExpressionSyntax p:
+                return ConstructionPassed(p.Expression, model, compilation, ct, hops);
+            case IdentifierNameSyntax id when model.GetSymbolInfo(id, ct).Symbol is ILocalSymbol local:
+                foreach (var declarator in local.DeclaringSyntaxReferences.Select(r => r.GetSyntax(ct)).OfType<VariableDeclaratorSyntax>())
+                {
+                    var value = declarator.Initializer?.Value ?? SingleAssignment(declarator, local, model, ct);
+                    if (value is not null) return ConstructionPassed(value, model, compilation, ct, hops - 1);
+                }
+                return null;
+            case InvocationExpressionSyntax inv when model.GetSymbolInfo(inv, ct).Symbol is IMethodSymbol target:
+                foreach (var r in (target.OriginalDefinition.PartialImplementationPart ?? target.OriginalDefinition).DeclaringSyntaxReferences)
+                {
+                    if (!compilation.ContainsSyntaxTree(r.SyntaxTree)) continue;
+                    var helperModel = r.SyntaxTree == model.SyntaxTree ? model : compilation.GetSemanticModel(r.SyntaxTree);
+                    foreach (var returned in ReturnedExpressions(r.GetSyntax(ct)))
+                        if (ConstructionPassed(returned, helperModel, compilation, ct, hops - 1) is { } found)
+                            return found;
+                }
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>How many members a construction or <c>with</c> copy sets: constructor arguments or initializer entries, whichever is more.</summary>
+    private static int MembersSet(ExpressionSyntax construction) => construction switch
+    {
+        BaseObjectCreationExpressionSyntax c => Math.Max(c.ArgumentList?.Arguments.Count ?? 0, c.Initializer?.Expressions.Count ?? 0),
+        WithExpressionSyntax with => with.Initializer.Expressions.Count,
+        _ => 0
+    };
+
+    /// <summary>The value of the one plain assignment to a local declared without an initializer, if there is exactly one.</summary>
+    private static ExpressionSyntax? SingleAssignment(VariableDeclaratorSyntax declarator, ILocalSymbol local, SemanticModel model, CancellationToken ct)
+    {
+        if (declarator.FirstAncestorOrSelf<BlockSyntax>() is not { } scope) return null;
+        var assignments = scope.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Where(a => a.Left is IdentifierNameSyntax name && name.Identifier.Text == local.Name
+                && SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(a.Left, ct).Symbol, local))
+            .ToList();
+        return assignments is [{ RawKind: (int)SyntaxKind.SimpleAssignmentExpression } only] ? only.Right : null;
+    }
+
+    /// <summary>What a method or local function returns: its expression body, or its <c>return</c> statements outside nested functions.</summary>
+    private static IEnumerable<ExpressionSyntax> ReturnedExpressions(SyntaxNode declaration)
+    {
+        var (block, arrow) = declaration switch
+        {
+            BaseMethodDeclarationSyntax m => (m.Body, m.ExpressionBody),
+            LocalFunctionStatementSyntax f => (f.Body, f.ExpressionBody),
+            _ => (null, null)
         };
+        if (arrow is not null) return [arrow.Expression];
+        if (block is null) return [];
+        return block.DescendantNodes(n => n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax))
+            .OfType<ReturnStatementSyntax>()
+            .Select(r => r.Expression)
+            .OfType<ExpressionSyntax>();
+    }
 
     private static string StripAsyncName(string name)
         => name.EndsWith("Async", StringComparison.Ordinal) && name.Length > 5 ? name[..^5] : name;

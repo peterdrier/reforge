@@ -279,6 +279,8 @@ public static class MethodBehaviourAnalyzer
         }
     }
 
+    internal static bool IsMutatingCollectionCallName(string name) => MutatingCalls.Contains(name);
+
     private static readonly HashSet<string> MutatingCalls = new(StringComparer.Ordinal)
     {
         "Add", "AddRange", "Insert", "InsertRange", "Remove", "RemoveAt", "RemoveAll", "RemoveRange", "RemoveWhere",

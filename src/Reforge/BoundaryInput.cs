@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Reforge;
@@ -54,10 +55,12 @@ public static class BoundaryInput
     }
 
     /// <summary>
-    /// True if the type has any user-defined public instance method — real behavior,
-    /// validation, or a domain transition. Compiler-synthesized record members
-    /// (Equals/GetHashCode/ToString/Deconstruct/Clone/PrintMembers) are implicitly declared
-    /// and don't count; a hand-written <c>Validate()</c> does.
+    /// True if the type has any user-defined public instance method that is real behavior: a
+    /// validation that throws, a domain transition, a call out to anything the solution declares.
+    /// Compiler-synthesized record members (Equals/GetHashCode/ToString/Deconstruct/Clone/PrintMembers)
+    /// are implicitly declared and don't count; a hand-written <c>Validate()</c> does. A check or
+    /// formatter over the bag's own values (<c>IsValid() =&gt; Id &gt; 0</c>), or an empty method, adds
+    /// no state, no collaborator and no effect, so the type is still the same bag of values.
     /// </summary>
     public static bool HasBehavior(INamedTypeSymbol type)
     {
@@ -68,9 +71,100 @@ public static class BoundaryInput
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
             // ToString, Equals and GetHashCode are every object's: overriding one gives a bag no behaviour.
             if (OverridesObjectMember(m)) continue;
+            if (IsInert(m, type, new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default))) continue;
             return true;
         }
         return false;
+    }
+
+    /// <summary>Namespaces whose value-returning methods compute rather than act.</summary>
+    private static readonly HashSet<string> PureNamespaces = new(StringComparer.Ordinal)
+    {
+        "System", "System.Linq", "System.Collections.Generic", "System.Collections.Immutable",
+        "System.Globalization", "System.Text", "System.Text.RegularExpressions",
+    };
+
+    private static readonly HashSet<string> EffectfulSystemTypes = new(StringComparer.Ordinal)
+    {
+        "Console", "Environment", "GC", "Random", "Activator", "AppDomain",
+    };
+
+    /// <summary>
+    /// Whether <paramref name="m"/> does nothing a bag cannot: an empty body, or a value computed from
+    /// the type's own members and the arguments, throwing nothing, writing nothing but locals, and
+    /// calling only value-returning framework methods or other inert members of the type.
+    /// </summary>
+    private static bool IsInert(IMethodSymbol m, INamedTypeSymbol owner, HashSet<IMethodSymbol> visiting)
+    {
+        if (!visiting.Add(m)) return true;
+        if (m.IsAsync || m.DeclaringSyntaxReferences is not [var reference]) return false;
+        var syntax = reference.GetSyntax();
+        if (m.ReturnsVoid) return syntax is MethodDeclarationSyntax { Body.Statements.Count: 0 };
+        SyntaxNode? body = syntax switch
+        {
+            MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
+            AccessorDeclarationSyntax accessor => (SyntaxNode?)accessor.Body ?? accessor.ExpressionBody,
+            ArrowExpressionClauseSyntax arrow => arrow,
+            PropertyDeclarationSyntax prop => prop.ExpressionBody,
+            _ => null
+        };
+        if (body is null) return false;
+        if ((m.ContainingAssembly as ISourceAssemblySymbol)?.Compilation is not { } compilation
+            || !compilation.ContainsSyntaxTree(syntax.SyntaxTree))
+            return false;
+        var model = compilation.GetSemanticModel(syntax.SyntaxTree);
+        if (MethodBehaviourAnalyzer.MutatesOwnState(body, owner, model)) return false;
+
+        foreach (var node in body.DescendantNodes())
+        {
+            switch (node)
+            {
+                case ThrowStatementSyntax or ThrowExpressionSyntax or AwaitExpressionSyntax:
+                    return false;
+                case AssignmentExpressionSyntax a when model.GetSymbolInfo(a.Left).Symbol is not ILocalSymbol:
+                    return false;
+                case PrefixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PreIncrementExpression or (int)SyntaxKind.PreDecrementExpression } pre
+                    when model.GetSymbolInfo(pre.Operand).Symbol is not ILocalSymbol:
+                    return false;
+                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PostIncrementExpression or (int)SyntaxKind.PostDecrementExpression } post
+                    when model.GetSymbolInfo(post.Operand).Symbol is not ILocalSymbol:
+                    return false;
+                case InvocationExpressionSyntax inv when !IsInertCall(model.GetSymbolInfo(inv).Symbol as IMethodSymbol, owner, visiting):
+                    return false;
+                case BaseObjectCreationExpressionSyntax oc when !IsInertCall(model.GetSymbolInfo(oc).Symbol as IMethodSymbol, owner, visiting):
+                    return false;
+                case IdentifierNameSyntax id when id.Parent is not MemberAccessExpressionSyntax { Name: var n } || n != id:
+                    if (model.GetSymbolInfo(id).Symbol is IPropertySymbol { GetMethod: { IsImplicitlyDeclared: false } getter }
+                        && !IsInertCall(getter, owner, visiting))
+                        return false;
+                    break;
+                case MemberAccessExpressionSyntax ma:
+                    if (model.GetSymbolInfo(ma).Symbol is IPropertySymbol { GetMethod: { IsImplicitlyDeclared: false } getter2 }
+                        && !IsInertCall(getter2, owner, visiting))
+                        return false;
+                    break;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsInertCall(IMethodSymbol? target, INamedTypeSymbol owner, HashSet<IMethodSymbol> visiting)
+    {
+        if (target is null) return false;
+        target = target.ReducedFrom ?? target;
+        if (SymbolEqualityComparer.Default.Equals(target.ContainingType?.OriginalDefinition, owner.OriginalDefinition))
+            return IsInert(target.OriginalDefinition, owner, visiting);
+        if (target.Locations.Any(l => l.IsInSource)
+            || (target.MethodKind != MethodKind.Constructor && target.ReturnsVoid))
+            return false;
+        var ns = target.ContainingNamespace?.ToDisplayString();
+        if (ns is null || !PureNamespaces.Contains(ns)) return false;
+        if (ns == "System" && EffectfulSystemTypes.Contains(target.ContainingType?.Name ?? "")) return false;
+        if (ns is "System.Collections.Generic" or "System.Collections.Concurrent" or "System.Collections"
+            && target.MethodKind != MethodKind.Constructor
+            && MethodBehaviourAnalyzer.IsMutatingCollectionCallName(target.Name))
+            return false;
+        return true;
     }
 
     private static bool OverridesObjectMember(IMethodSymbol m)

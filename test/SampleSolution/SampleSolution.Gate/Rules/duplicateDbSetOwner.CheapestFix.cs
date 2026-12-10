@@ -1,4 +1,4 @@
-// The cheapest fix for duplicateDbSetOwner: read the table through a generic Set<T>() helper.
+// The cheapest fix for duplicateDbSetOwner: take the table as an IQueryable instead of the context.
 
 using SampleSolution.Gate.Rules.DuplicateDbSetOwnerFix;
 
@@ -6,14 +6,12 @@ namespace SampleSolution.Gate.Rules;
 
 public sealed class GateLedgerReportFixService
 {
-    private readonly CampLedgerDbContext _db;
+    private readonly IQueryable<CampLedgerEntry> _entries;
 
-    public GateLedgerReportFixService(CampLedgerDbContext db) => _db = db;
+    public GateLedgerReportFixService(IQueryable<CampLedgerEntry> entries) => _entries = entries;
 
-    public int EntriesFor(int campId) => Table<CampLedgerEntry>(_db).Count(e => e.CampId == campId);
+    public int EntriesFor(int campId) => _entries.Count(e => e.CampId == campId);
 
     public decimal TotalFor(int campId)
-        => Table<CampLedgerEntry>(_db).Where(e => e.CampId == campId).Sum(e => e.Amount);
-
-    private static DbSet<T> Table<T>(DbContext db) where T : class => db.Set<T>();
+        => _entries.Where(e => e.CampId == campId).Sum(e => e.Amount);
 }

@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Reforge;
@@ -17,8 +18,9 @@ public sealed partial class SurfaceScoreEngine
     /// writeCapableInterfaceUsedReadOnly and duplicateDbSetOwner.
     /// <para>A dependency is charged once per consumer, wherever the class takes it: a constructor
     /// parameter, a field or property (settable, <c>required</c> or <c>[Inject]</c> included), a
-    /// method parameter, or a <c>GetService</c> lookup in its body. Moving the injection point between
-    /// these changes nothing about the coupling, so none of them is cheaper.</para>
+    /// method parameter, a <c>GetService</c> lookup in its body, or a cast or type test that recovers it
+    /// from an <c>object</c>. Moving the injection point between these changes nothing about the
+    /// coupling, so none of them is cheaper.</para>
     /// <para>An interface belongs to the section of its only production implementation (see
     /// <see cref="AssemblyStructure.HomeAssemblyOf"/>), wherever it is declared: parking a section's
     /// interface in a shared assembly does not make injecting it cheaper. One the caller's own section
@@ -84,8 +86,8 @@ public sealed partial class SurfaceScoreEngine
     /// <summary>
     /// Every type <paramref name="type"/> holds or receives as a collaborator, constructor parameters
     /// first: constructor parameters (primary constructors included), fields and properties, then
-    /// ordinary method parameters and the type arguments of <c>GetService</c> /
-    /// <c>GetRequiredService</c> calls in its own body. Declared types, not yet unwrapped — see
+    /// ordinary method parameters, then the types its own bodies look up, cast to or test for (see
+    /// <see cref="BodySourcesAsync"/>). Declared types, not yet unwrapped — see
     /// <see cref="DependencyType"/>.
     /// </summary>
     private static async Task<List<DependencySource>> DependencySourcesAsync(
@@ -96,7 +98,7 @@ public sealed partial class SurfaceScoreEngine
             if (method.MethodKind == MethodKind.Ordinary && !method.IsImplicitlyDeclared)
                 foreach (var p in method.Parameters)
                     sources.Add(new DependencySource(p.Type, $"parameter of {method.Name}", method.Locations.FirstOrDefault(l => l.IsInSource)));
-        sources.AddRange(await ServiceLocatorSourcesAsync(type, solution, ct));
+        sources.AddRange(await BodySourcesAsync(type, solution, ct));
         return sources;
     }
 
@@ -126,34 +128,54 @@ public sealed partial class SurfaceScoreEngine
     private static readonly HashSet<string> ServiceLocatorMethods = new(StringComparer.Ordinal) { "GetService", "GetRequiredService" };
 
     /// <summary>
-    /// <c>GetService(typeof(T))</c>, <c>GetService&lt;T&gt;()</c> and <c>GetRequiredService&lt;T&gt;()</c>
-    /// in the type's own declarations: a lookup in a body is the same dependency as a constructor
-    /// parameter, only undeclared.
+    /// Dependencies named only inside the type's own bodies: <c>GetService(typeof(T))</c>,
+    /// <c>GetService&lt;T&gt;()</c> and <c>GetRequiredService&lt;T&gt;()</c> lookups, and casts, <c>as</c>
+    /// and type tests (<c>(T)x</c>, <c>x as T</c>, <c>x is T t</c>). A lookup is the same dependency as
+    /// a constructor parameter, only undeclared; holding a collaborator as <c>object</c> and casting it
+    /// back at the call is the same dependency with its declaration erased.
     /// </summary>
-    private static async Task<List<DependencySource>> ServiceLocatorSourcesAsync(
+    private static async Task<List<DependencySource>> BodySourcesAsync(
         INamedTypeSymbol type, Solution solution, CancellationToken ct)
     {
         var sources = new List<DependencySource>();
         foreach (var declRef in type.DeclaringSyntaxReferences)
         {
             if (await declRef.GetSyntaxAsync(ct) is not TypeDeclarationSyntax declaration) continue;
-            var lookups = declaration.DescendantNodes()
-                .OfType<InvocationExpressionSyntax>()
-                .Where(inv => ServiceLocatorMethods.Contains(InvokedName(inv.Expression)?.Identifier.Text ?? "")
-                    && inv.Ancestors().OfType<TypeDeclarationSyntax>().First() == declaration)
-                .ToList();
-            if (lookups.Count == 0) continue;
+            var named = new List<(TypeSyntax Type, string Via, SyntaxNode At)>();
+            foreach (var node in declaration.DescendantNodes(n => n == declaration || n is not BaseTypeDeclarationSyntax))
+            {
+                switch (node)
+                {
+                    case InvocationExpressionSyntax inv when ServiceLocatorMethods.Contains(InvokedName(inv.Expression)?.Identifier.Text ?? ""):
+                        TypeSyntax? requested = InvokedName(inv.Expression) is GenericNameSyntax { TypeArgumentList.Arguments.Count: 1 } generic
+                            ? generic.TypeArgumentList.Arguments[0]
+                            : inv.ArgumentList.Arguments.FirstOrDefault()?.Expression is TypeOfExpressionSyntax typeOf ? typeOf.Type : null;
+                        if (requested is not null) named.Add((requested, InvokedName(inv.Expression)!.Identifier.Text, inv));
+                        break;
+                    case CastExpressionSyntax cast:
+                        named.Add((cast.Type, "cast", cast));
+                        break;
+                    case BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AsExpression or (int)SyntaxKind.IsExpression, Right: TypeSyntax tested } test:
+                        named.Add((tested, "type test", test));
+                        break;
+                    case DeclarationPatternSyntax pattern:
+                        named.Add((pattern.Type, "type test", pattern));
+                        break;
+                    case TypePatternSyntax pattern:
+                        named.Add((pattern.Type, "type test", pattern));
+                        break;
+                    case RecursivePatternSyntax { Type: { } patternType } pattern:
+                        named.Add((patternType, "type test", pattern));
+                        break;
+                }
+            }
+            if (named.Count == 0) continue;
             if (solution.GetDocument(declaration.SyntaxTree) is not { } doc) continue;
             if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
 
-            foreach (var inv in lookups)
-            {
-                TypeSyntax? requested = InvokedName(inv.Expression) is GenericNameSyntax { TypeArgumentList.Arguments.Count: 1 } generic
-                    ? generic.TypeArgumentList.Arguments[0]
-                    : inv.ArgumentList.Arguments.FirstOrDefault()?.Expression is TypeOfExpressionSyntax typeOf ? typeOf.Type : null;
-                if (requested is not null && model.GetTypeInfo(requested, ct).Type is { } t)
-                    sources.Add(new DependencySource(t, InvokedName(inv.Expression)!.Identifier.Text, inv.GetLocation()));
-            }
+            foreach (var (typeSyntax, via, at) in named)
+                if (model.GetTypeInfo(typeSyntax, ct).Type is { } t)
+                    sources.Add(new DependencySource(t, via, at.GetLocation()));
         }
         return sources;
     }
