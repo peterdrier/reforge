@@ -52,7 +52,7 @@ public class CommandRegistryTests
 
     /// <summary>
     /// The cold host offers everything; the server offers only what the client will relay to it.
-    /// The difference is exactly the plumbing commands, history, and the four transforms, and it is a
+    /// The difference is exactly the plumbing commands, history, and the transforms, and it is a
     /// registry property rather than a list either host maintains.
     /// </summary>
     [Fact]
@@ -65,7 +65,11 @@ public class CommandRegistryTests
         Assert.Equal(CommandRegistry.Specs.Count(s => s.RelayEligible), hot.Count);
 
         var onlyCold = cold.Except(hot, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
-        Assert.Equal(new[] { "history", "install", "mcp", "narrow-visibility", "prune-project-ref", "remove-parameter", "rename", "request", "serve", "skill", "stop" }, onlyCold);
+        Assert.Equal(new[]
+        {
+            "extract-interface", "history", "inject", "install", "mcp", "move-method", "narrow-interface", "narrow-visibility",
+            "prune-project-ref", "remove-parameter", "rename", "request", "serve", "skill", "stop"
+        }, onlyCold);
     }
 
     /// <summary>
@@ -147,6 +151,10 @@ public class CommandRegistryTests
     [InlineData("narrow-visibility")]
     [InlineData("prune-project-ref")]
     [InlineData("remove-parameter")]
+    [InlineData("narrow-interface")]
+    [InlineData("extract-interface")]
+    [InlineData("inject")]
+    [InlineData("move-method")]
     public void Transforms_AreNotRelayed_AndOfferApply(string name)
     {
         Assert.False(CommandRegistry.IsRelayEligible(name));

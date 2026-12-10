@@ -5,6 +5,8 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
 namespace Reforge;
@@ -25,14 +27,15 @@ internal sealed record TransformPlan(Solution After, IReadOnlyList<FileEdit> Fil
 internal sealed record TransformRefusal(string Message) : TransformResult;
 
 /// <summary>One file's whole text before and after, by absolute path.</summary>
-internal sealed record FileEdit(string Path, string OldText, string NewText);
+/// <param name="Created">The file does not exist yet; <paramref name="OldText"/> is empty.</param>
+internal sealed record FileEdit(string Path, string OldText, string NewText, bool Created = false);
 
 internal sealed record CompileError(string File, int Line, string Id, string Message)
 {
     public override string ToString() => $"{File}:{Line}: {Id} {Message}";
 }
 
-internal sealed record FileDiff(string File, string Diff);
+internal sealed record FileDiff(string File, string Diff, bool Created = false);
 
 /// <param name="Message">Why nothing was written, when the reason is not <paramref name="CompileErrors"/>.</param>
 internal sealed record TransformReport(
@@ -124,7 +127,7 @@ internal static class TransformRunner
             .Where(e => e.OldText != e.NewText)
             .OrderBy(e => e.Path, StringComparer.Ordinal).ToList();
         var diffs = edits
-            .Select(e => new FileDiff(LocationHelper.NormalizePath(e.Path, dir), UnifiedDiff(e.OldText, e.NewText)))
+            .Select(e => new FileDiff(LocationHelper.NormalizePath(e.Path, dir), UnifiedDiff(e.OldText, e.NewText), e.Created))
             .ToList();
 
         var errors = await NewCompileErrorsAsync(before, after, dir, ct);
@@ -133,6 +136,217 @@ internal static class TransformRunner
 
         var failure = WriteAll(edits, write ?? WriteAtomically);
         return new TransformReport(failure is null, diffs, [], failure);
+    }
+
+    // ---------------- Guards shared by transforms ----------------
+
+    /// <summary>
+    /// Why <paramref name="symbol"/> cannot be changed because a Razor view of its project, or of a
+    /// project depending on it, names it — views are outside the compilation — or null.
+    /// </summary>
+    internal static string? RazorViewBlocker(Solution solution, ISymbol symbol, string action = "rename")
+    {
+        if (symbol.Kind is SymbolKind.Local or SymbolKind.Parameter || symbol.DeclaredAccessibility == Accessibility.Private)
+            return null;
+        var assemblyName = symbol.ContainingAssembly?.Name;
+        if (assemblyName is null) return null;
+        var viewName = symbol is IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { } type } ? type.Name : symbol.Name;
+        var viewer = DeclaringAndDependentProjects(solution, [assemblyName])
+            .FirstOrDefault(p => SurfaceScoreEngine.RazorNames(p).Contains(viewName));
+        return viewer is null
+            ? null
+            : $"Cannot {action} '{symbol.ToDisplayString()}': a Razor view in {viewer.Name} names '{viewName}', and views are outside the compilation.";
+    }
+
+    /// <summary>
+    /// Why <paramref name="members"/> cannot be rewritten because a call or member access on a
+    /// <c>dynamic</c> receiver names one of them, or null. Such a call binds by name at run time, so
+    /// no reference search finds it and no compile gate sees it break. Conservative: any dynamic use
+    /// of the same name in a declaring project, or a project depending on one, refuses.
+    /// </summary>
+    internal static async Task<string?> DynamicCallBlockerAsync(Solution solution, IEnumerable<ISymbol> members,
+        string action, CancellationToken ct)
+    {
+        var list = members.ToList();
+        var methods = list.OfType<IMethodSymbol>().Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        var others = list.Where(m => m is IPropertySymbol or IFieldSymbol or IEventSymbol).Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        if (methods.Count == 0 && others.Count == 0) return null;
+
+        var assemblies = list.Select(m => m.ContainingAssembly?.Name).OfType<string>();
+        foreach (var project in DeclaringAndDependentProjects(solution, assemblies))
+            foreach (var document in project.Documents)
+            {
+                var root = await document.GetSyntaxRootAsync(ct);
+                if (root is null) continue;
+                SemanticModel? model = null;
+                foreach (var node in root.DescendantNodes())
+                {
+                    var (receiver, name, isCall) = node switch
+                    {
+                        InvocationExpressionSyntax call => (Receiver(call.Expression), CalleeName(call.Expression), true),
+                        MemberAccessExpressionSyntax access when !IsCallee(access) => (access.Expression, access.Name.Identifier.ValueText, false),
+                        MemberBindingExpressionSyntax binding when !IsCallee(binding) => (Receiver(binding), binding.Name.Identifier.ValueText, false),
+                        _ => (null, null, false)
+                    };
+                    if (receiver is null || name is null || !(isCall ? methods : others).Contains(name)) continue;
+                    model ??= await document.GetSemanticModelAsync(ct);
+                    if (model?.GetTypeInfo(receiver, ct).Type?.TypeKind != TypeKind.Dynamic) continue;
+
+                    var where = $"{Path.GetFileName(document.FilePath)}:{node.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
+                    return isCall
+                        ? $"Cannot {action}: a dynamic invocation at {where} calls '{name}', which cannot be statically rewritten."
+                        : $"Cannot {action}: a dynamic member access at {where} names '{name}', which cannot be statically rewritten.";
+                }
+            }
+        return null;
+
+        static bool IsCallee(ExpressionSyntax e) => e.Parent is InvocationExpressionSyntax call && call.Expression == e;
+
+        static string? CalleeName(ExpressionSyntax callee) => callee switch
+        {
+            MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
+            MemberBindingExpressionSyntax binding => binding.Name.Identifier.ValueText,
+            _ => null
+        };
+
+        static ExpressionSyntax? Receiver(ExpressionSyntax callee) => callee switch
+        {
+            MemberAccessExpressionSyntax access => access.Expression,
+            MemberBindingExpressionSyntax binding => binding.FirstAncestorOrSelf<ConditionalAccessExpressionSyntax>()?.Expression,
+            _ => null
+        };
+    }
+
+    /// <summary>The projects compiling these assemblies and every project depending on one, each file once.</summary>
+    private static IEnumerable<Project> DeclaringAndDependentProjects(Solution solution, IEnumerable<string> assemblyNames)
+    {
+        var names = assemblyNames.ToHashSet(StringComparer.Ordinal);
+        var graph = solution.GetProjectDependencyGraph();
+        var own = solution.Projects.Where(p => names.Contains(p.AssemblyName)).ToList();
+        var dependents = own.SelectMany(p => graph.GetProjectsThatTransitivelyDependOnThisProject(p.Id))
+            .Select(solution.GetProject).OfType<Project>();
+        return own.Concat(dependents).DistinctBy(p => p.FilePath ?? p.Id.ToString());
+    }
+
+    // ---------------- Syntax helpers shared by transforms ----------------
+
+    private static readonly SymbolDisplayFormat GlobalName =
+        SymbolDisplayFormat.FullyQualifiedFormat.WithGenericsOptions(SymbolDisplayGenericsOptions.None);
+
+    /// <summary>
+    /// How code at <paramref name="position"/> names <paramref name="type"/>, without type
+    /// arguments: its simple name when that already means the type there, or will once
+    /// <c>Import</c> is added; otherwise its <c>global::</c> name, so nothing else in scope by
+    /// that name can capture it.
+    /// </summary>
+    internal static (string Name, string? Import) NameAt(SemanticModel model, int position, INamedTypeSymbol type)
+    {
+        var definition = type.OriginalDefinition;
+        if (definition.ContainingType is not null)
+            return (definition.ToDisplayString(GlobalName), null);
+
+        var inScope = model.LookupNamespacesAndTypes(position, name: definition.Name)
+            .Where(s => s is INamespaceSymbol || s is INamedTypeSymbol t && t.Arity == definition.Arity)
+            .ToList();
+        if (inScope.Count == 1 && IsSame(inScope[0], definition))
+            return (definition.Name, null);
+        if (inScope.Count == 0)
+            return (definition.Name, definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : null);
+        return (definition.ToDisplayString(GlobalName), null);
+    }
+
+    /// <summary>
+    /// Whether two symbols are the same declaration, even when each was taken from a different
+    /// project's compilation (where they are distinct objects).
+    /// </summary>
+    internal static bool IsSame(ISymbol a, ISymbol b) => MethodBehaviourMap.Key(a) == MethodBehaviourMap.Key(b);
+
+    /// <summary>
+    /// Adds <c>using <paramref name="ns"/>;</c> among the file's top-level usings, System first and
+    /// then in order, unless it is there already. A file with none gets it above its first
+    /// declaration, below any header comment, followed by a blank line.
+    /// </summary>
+    internal static CompilationUnitSyntax WithUsing(CompilationUnitSyntax root, string ns)
+    {
+        var usings = root.Usings;
+        if (usings.Any(u => IsPlain(u) && u.NamespaceOrType.ToString() == ns)) return root;
+
+        var eol = SyntaxFactory.EndOfLine(Eol(root.ToFullString()));
+        var directive = SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(ns).WithLeadingTrivia(SyntaxFactory.Space))
+            .WithTrailingTrivia(eol);
+
+        if (usings.Count == 0)
+        {
+            var next = root.Externs.Count == 0 ? root.GetFirstToken(includeZeroWidth: true) : default;
+            var header = next.LeadingTrivia.TakeWhile(t => !t.IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia)
+                && !t.IsKind(SyntaxKind.MultiLineDocumentationCommentTrivia)).ToList();
+            if (header.Count > 0)
+                root = root.ReplaceToken(next, next.WithLeadingTrivia(next.LeadingTrivia.Skip(header.Count)));
+            return root.WithUsings(SyntaxFactory.SingletonList(directive.WithLeadingTrivia(header).WithTrailingTrivia(eol, eol)));
+        }
+
+        var plain = Enumerable.Range(0, usings.Count).Where(i => IsPlain(usings[i])).ToList();
+        var index = plain.FirstOrDefault(i => Order(usings[i].NamespaceOrType.ToString(), ns) > 0, -1);
+        if (index < 0)
+            index = plain.Count > 0 ? plain[^1] + 1 : usings.LastIndexOf(u => u.GlobalKeyword != default) + 1;
+        if (index == 0)
+        {
+            // Take over the first using's leading trivia, so a file header stays on top.
+            directive = directive.WithLeadingTrivia(usings[0].GetLeadingTrivia());
+            usings = usings.Replace(usings[0], usings[0].WithoutLeadingTrivia());
+        }
+        return root.WithUsings(usings.Insert(index, directive));
+
+        static bool IsPlain(UsingDirectiveSyntax u) => u.Alias is null && u.StaticKeyword == default && u.GlobalKeyword == default;
+
+        static int Order(string a, string b) =>
+            IsSystem(a) != IsSystem(b) ? (IsSystem(a) ? -1 : 1) : string.CompareOrdinal(a, b);
+
+        static bool IsSystem(string n) => n == "System" || n.StartsWith("System.", StringComparison.Ordinal);
+    }
+
+    /// <summary>A type's declaration in the file named after it, else its first.</summary>
+    internal static SyntaxReference PrimaryDeclaration(INamedTypeSymbol type) =>
+        type.DeclaringSyntaxReferences.FirstOrDefault(r => Path.GetFileName(r.SyntaxTree.FilePath).Split('.')[0] == type.Name)
+        ?? type.DeclaringSyntaxReferences[0];
+
+    /// <summary>The namespaces a project imports everywhere through <c>global using</c>, implicit usings included.</summary>
+    internal static async Task<HashSet<string>> GlobalUsingsAsync(Project project, CancellationToken ct)
+    {
+        var compilation = await project.GetCompilationAsync(ct);
+        return compilation is null
+            ? []
+            : compilation.SyntaxTrees.Select(t => (CompilationUnitSyntax)t.GetRoot(ct))
+                .SelectMany(r => r.Usings)
+                .Where(u => u.GlobalKeyword != default && u.Alias is null && u.StaticKeyword == default)
+                .Select(u => u.NamespaceOrType.ToString())
+                .ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>The line break a text uses: CRLF if it has any, else LF.</summary>
+    internal static string Eol(string text) => text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+
+    /// <summary>The whitespace a node's line starts with, when the node starts its line.</summary>
+    internal static SyntaxTriviaList Indent(SyntaxNode node) =>
+        node.GetLeadingTrivia() is { Count: > 0 } leading && leading[^1].IsKind(SyntaxKind.WhitespaceTrivia)
+            ? SyntaxFactory.TriviaList(leading[^1])
+            : SyntaxFactory.TriviaList();
+
+    /// <summary>
+    /// The indentation of a type's members, and the declaration with an empty one-line body
+    /// (<c>{ }</c>) opened onto separate lines so members can go in it.
+    /// </summary>
+    internal static (string Indent, TypeDeclarationSyntax Declaration) MemberIndent(TypeDeclarationSyntax declaration, SyntaxTrivia eol)
+    {
+        if (declaration.Members.Count > 0)
+            return (Indent(declaration.Members[0]).ToFullString(), declaration);
+
+        var outer = Indent(declaration);
+        if (!declaration.OpenBraceToken.TrailingTrivia.Any(SyntaxKind.EndOfLineTrivia))
+            declaration = declaration
+                .WithOpenBraceToken(declaration.OpenBraceToken.WithTrailingTrivia(eol))
+                .WithCloseBraceToken(declaration.CloseBraceToken.WithLeadingTrivia(outer));
+        return (outer.ToFullString() + "    ", declaration);
     }
 
     // ---------------- Edits ----------------
@@ -176,6 +390,19 @@ internal static class TransformRunner
                 (await after.GetDocument(id)!.GetTextAsync(ct)).ToString());
             if (byPath.TryGetValue(path, out var existing) && existing.NewText != edit.NewText)
                 return ([], $"{path} is compiled more than once and the copies were edited differently; nothing written.");
+            byPath[path] = edit;
+        }
+
+        // A new file, added once per project that compiles it (each target framework).
+        foreach (var id in after.GetChanges(before).GetProjectChanges().SelectMany(p => p.GetAddedDocuments()))
+        {
+            var newDoc = after.GetDocument(id)!;
+            if (newDoc.FilePath is not { } path)
+                return ([], $"{newDoc.Name} would be created but has no file path; nothing written.");
+
+            var edit = new FileEdit(path, "", (await newDoc.GetTextAsync(ct)).ToString(), Created: true);
+            if (byPath.TryGetValue(path, out var existing) && (!existing.Created || existing.NewText != edit.NewText))
+                return ([], $"{path} would be created more than once with different text; nothing written.");
             byPath[path] = edit;
         }
         return (byPath.Values.ToList(), null);
@@ -268,15 +495,24 @@ internal static class TransformRunner
 
     /// <summary>
     /// Writes every edit or none. Each file is first checked to still hold the text the edit was
-    /// computed from and encoded in its own encoding, BOM and line endings; only then is anything
-    /// written. A write that fails restores the files already written from their original bytes.
+    /// computed from and encoded in its own encoding, BOM and line endings, and each new file not to
+    /// exist yet; only then is anything written. A write that fails restores the files already
+    /// written from their original bytes and deletes the ones it created.
     /// </summary>
     /// <returns>Null on success, else why nothing (or, if a restore failed too, what) was written.</returns>
     private static string? WriteAll(IReadOnlyList<FileEdit> edits, Action<string, byte[]> write)
     {
-        var staged = new List<(string Path, byte[] Original, byte[] Updated)>();
+        var staged = new List<(string Path, byte[]? Original, byte[] Updated)>();
         foreach (var edit in edits)
         {
+            if (edit.Created)
+            {
+                if (File.Exists(edit.Path))
+                    return $"{edit.Path} already exists. Nothing written; run the command again.";
+                staged.Add((edit.Path, null, new UTF8Encoding(false).GetBytes(edit.NewText)));
+                continue;
+            }
+
             byte[] original;
             try { original = File.ReadAllBytes(edit.Path); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -298,7 +534,7 @@ internal static class TransformRunner
             staged.Add((edit.Path, original, updated));
         }
 
-        var written = new List<(string Path, byte[] Original)>();
+        var written = new List<(string Path, byte[]? Original)>();
         foreach (var (path, original, updated) in staged)
         {
             try
@@ -311,7 +547,11 @@ internal static class TransformRunner
                 var unrestored = new List<string>();
                 foreach (var (done, bytes) in written)
                 {
-                    try { write(done, bytes); }
+                    try
+                    {
+                        if (bytes is null) File.Delete(done);
+                        else write(done, bytes);
+                    }
                     catch (Exception again) when (again is IOException or UnauthorizedAccessException) { unrestored.Add(done); }
                 }
                 return unrestored.Count == 0
@@ -484,7 +724,7 @@ internal static class TransformRunner
                 command,
                 applied = report.Applied,
                 filesChanged = report.Edits.Count,
-                edits = report.Edits.Select(e => new { file = e.File, diff = e.Diff }),
+                edits = report.Edits.Select(e => new { file = e.File, created = e.Created ? true : (bool?)null, diff = e.Diff }),
                 compileErrors = report.CompileErrors.Select(e => new { file = e.File, line = e.Line, id = e.Id, message = e.Message }),
                 message = report.Message
             }, JsonOptions));
@@ -510,7 +750,7 @@ internal static class TransformRunner
             foreach (var edit in report.Edits)
             {
                 stdout.WriteLine();
-                stdout.WriteLine($"--- {edit.File}");
+                stdout.WriteLine(edit.Created ? "--- /dev/null" : $"--- {edit.File}");
                 stdout.WriteLine($"+++ {edit.File}");
                 stdout.Write(edit.Diff);
             }
