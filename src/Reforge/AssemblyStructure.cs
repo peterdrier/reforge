@@ -23,6 +23,12 @@ namespace Reforge;
 /// of <c>H</c> when <c>H</c> holds more than half the credit and no interface of <c>S</c> is
 /// implemented by <c>S</c> alone. A section that implements its own interfaces is never a
 /// satellite, so neither is a shared base assembly.</para>
+/// <para>Two shapes publish interfaces for others to implement without being contracts. A core
+/// layer (<c>Domain</c>, <c>Application</c>) declares ports that Infrastructure implements, but it
+/// also holds entities and handlers: an assembly declaring a behaviour-bearing class (see
+/// <see cref="BearsBehaviour"/>) is never a satellite. And a marker interface (<c>IRequest</c>) has
+/// nothing to implement, so tagging a type with it is no evidence of a home: markers earn no
+/// credit.</para>
 /// </remarks>
 internal sealed class AssemblyStructure
 {
@@ -65,6 +71,7 @@ internal sealed class AssemblyStructure
         var production = compilations.Keys.ToHashSet(StringComparer.Ordinal);
 
         var published = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var behaviourBearing = new HashSet<string>(StringComparer.Ordinal);
         var interfaceByKey = new Dictionary<string, INamedTypeSymbol>(StringComparer.Ordinal);
         // interface -> implementing assembly -> types there that implement it
         var implementers = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
@@ -78,7 +85,7 @@ internal sealed class AssemblyStructure
                 if (type.IsImplicitlyDeclared) continue;
                 if (type.TypeKind == TypeKind.Interface)
                 {
-                    if (SurfaceVisibility.IsExported(type))
+                    if (SurfaceVisibility.IsExported(type) && !IsMarker(type))
                     {
                         Add(published, assembly, SolutionClassifier.TypeKey(type));
                         interfaceByKey[SolutionClassifier.TypeKey(type)] = type;
@@ -86,6 +93,7 @@ internal sealed class AssemblyStructure
                 }
                 else
                 {
+                    if (BearsBehaviour(type)) behaviourBearing.Add(assembly);
                     foreach (var i in type.AllInterfaces)
                     {
                         if (i.ContainingAssembly?.Name is not { } declaring || !production.Contains(declaring)) continue;
@@ -107,7 +115,7 @@ internal sealed class AssemblyStructure
 
         var satelliteHome = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (satellite, interfaces) in published.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            if (HomeOf(satellite, interfaces, implementers, consumers,
+            if (!behaviourBearing.Contains(satellite) && HomeOf(satellite, interfaces, implementers, consumers,
                     (assembly, key) => NamesInSource(compilations[assembly], interfaceByKey[key], ct)
                         || ViewNames(assembly).Contains(interfaceByKey[key].Name)) is { } home)
                 satelliteHome[satellite] = home;
@@ -184,6 +192,22 @@ internal sealed class AssemblyStructure
         }
         return false;
     }
+
+    /// <summary>
+    /// A class that does work rather than carry data: it declares an ordinary instance method with a
+    /// body that overrides nothing. Handlers, services and entities do; interfaces, DTOs, records,
+    /// enums, structs, exceptions and static helper or constant classes do not.
+    /// </summary>
+    private static bool BearsBehaviour(INamedTypeSymbol type) =>
+        type is { TypeKind: TypeKind.Class, IsStatic: false, IsRecord: false }
+        && type.GetMembers().Any(m => m is IMethodSymbol
+        {
+            MethodKind: MethodKind.Ordinary, IsStatic: false, IsAbstract: false, IsOverride: false
+        });
+
+    /// <summary>An interface with no members of its own or inherited, so nothing to implement.</summary>
+    private static bool IsMarker(INamedTypeSymbol @interface) =>
+        @interface.GetMembers().IsEmpty && @interface.AllInterfaces.All(i => i.GetMembers().IsEmpty);
 
     /// <summary>The types a declaration's members are written in: fields, properties, events, parameters and returns.</summary>
     private static IEnumerable<ITypeSymbol> MemberTypes(INamedTypeSymbol type)
