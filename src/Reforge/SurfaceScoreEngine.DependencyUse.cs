@@ -25,6 +25,10 @@ public sealed partial class SurfaceScoreEngine
     /// <see cref="AssemblyStructure.HomeAssemblyOf"/>), wherever it is declared: parking a section's
     /// interface in a shared assembly does not make injecting it cheaper. One the caller's own section
     /// declares stays the caller's: it is an extension point the caller consumes.</para>
+    /// <para>An interface no classification names is priced by what it publishes: as a full service
+    /// when any member writes, as a read interface otherwise. So the charge follows the dependency
+    /// through a rename out of every name pattern, and an unnamed read interface costs what a named
+    /// one does.</para>
     /// </summary>
     /// <returns>The (consumer section, dependency section) pairs charged, which already price the
     /// project reference between them.</returns>
@@ -34,6 +38,7 @@ public sealed partial class SurfaceScoreEngine
         ScoreReport report,
         AssemblyStructure structure,
         Solution solution,
+        MethodBehaviourMap behaviour,
         CancellationToken ct)
     {
         var priced = new HashSet<(string From, string To)>(SectionPairComparer.Instance);
@@ -65,19 +70,51 @@ public sealed partial class SurfaceScoreEngine
                     // implementation's own section pinned. It costs more than the interface.
                     rule = sameGroup ? null
                         : dep.Type.TypeKind == TypeKind.Interface ? "crossSectionFullService" : "crossSectionConcreteService";
+                else if (!sameGroup)
+                    rule = UnclassifiedInterfaceRule(dep, behaviour);
+                bool unclassified = rule is not null && dep.Tags.Count == 0;
 
                 if (rule is null) continue;
                 var weight = _config.Weight(rule);
                 if (weight == 0) continue;
 
                 var (file, line) = LocateMember(source.Location, c);
-                var via = source.Via is null ? "" : $" via {source.Via}";
+                var via = (source.Via is null ? "" : $" via {source.Via}") + (unclassified ? " (unclassified interface, priced by what it publishes)" : "");
                 AddEntry(report, c.Group, rule, weight, c.Type, file, line,
                     $"{c.Type.Name} <- {source.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}{via}");
                 if (!sameGroup) priced.Add((c.Group, depGroup));
             }
         }
         return priced;
+    }
+
+    /// <summary>
+    /// The dependency rule for an interface no classification names, read off its published members
+    /// (base interfaces included): <c>crossSectionFullService</c> when a method writes or a property
+    /// can be set, <c>crossSectionReadInterface</c> when it only reads, null when it publishes no
+    /// operation at all (a marker) or is not a behavioural interface (a DTO, a controller contract).
+    /// </summary>
+    private static string? UnclassifiedInterfaceRule(ClassifiedType dep, MethodBehaviourMap behaviour)
+    {
+        if (dep.Type.TypeKind != TypeKind.Interface || dep.Tags.Count > 0) return null;
+        bool any = false;
+        foreach (var member in dep.Type.AllInterfaces.Prepend(dep.Type).SelectMany(i => i.GetMembers()))
+        {
+            if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public) continue;
+            switch (member)
+            {
+                case IMethodSymbol { MethodKind: MethodKind.Ordinary } m:
+                    if (behaviour.IsWrite(m)) return "crossSectionFullService";
+                    any = true;
+                    break;
+                case IPropertySymbol { SetMethod: not null } or IEventSymbol:
+                    return "crossSectionFullService";
+                case IPropertySymbol:
+                    any = true;
+                    break;
+            }
+        }
+        return any ? "crossSectionReadInterface" : null;
     }
 
     /// <summary>A type a class takes a dependency through, and where. <c>Via</c> is null for a constructor parameter.</summary>

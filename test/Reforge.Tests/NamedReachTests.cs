@@ -115,13 +115,17 @@ public class NamedReachTests
             new AdhocProject("Fx.Mail", Letters + "\n" + Mailer, []),
             new AdhocProject("Fx.Shop", Shop, ["Fx.Mail"]));
 
+        // Checkout holds IMailer, a write interface of Mail's, so the edge is priced there and the
+        // reference floor is waived, with the satellite and without it.
         Assert.Equal(Charged(before), Charged(after));
-        Assert.Equal(["Shop -> Mail"], Charged(after));
+        Assert.Equal(["Shop: Checkout"], Charged(after));
+        Assert.Equal(0, before.Points("projectReference"));
+        Assert.Equal(0, after.Points("projectReference"));
         Assert.Equal(25, before.Points("foldableSatellite"));
         Assert.Equal(0, after.Points("foldableSatellite"));
         Assert.Equal(-25, after.Total - before.Total);
 
-        static List<string> Charged(ScoreReport r) => r.Entries("projectReference").Select(e => $"{e.Group} -> {e.Symbol}").Order().ToList();
+        static List<string> Charged(ScoreReport r) => r.Entries("crossSectionFullService").Select(e => $"{e.Group}: {e.Symbol}").Order().ToList();
     }
 
     [Fact]
@@ -137,8 +141,11 @@ public class NamedReachTests
             new AdhocProject("Fx.Base", Clock, []),
             new AdhocProject("Fx.Mail", LettersWithClock + "\n" + MailerWithClock, ["Fx.Base"]));
 
-        Assert.Equal(["Mail -> Base"], before.Entries("projectReference").Select(e => $"{e.Group} -> {e.Symbol}"));
-        Assert.Equal(before.Points("projectReference"), after.Points("projectReference"));
+        // Mailer takes Base's IClock, a read interface: charged once to Mail, whichever of its assemblies names it.
+        Assert.Equal(["Mail: Mailer"], before.Entries("crossSectionReadInterface").Select(e => $"{e.Group}: {e.Symbol}"));
+        Assert.Equal(before.Points("crossSectionReadInterface"), after.Points("crossSectionReadInterface"));
+        Assert.Equal(0, before.Points("projectReference"));
+        Assert.Equal(0, after.Points("projectReference"));
     }
 
     [Fact]
@@ -173,7 +180,8 @@ public class NamedReachTests
 
         Assert.Empty(dump.Satellites);
         // IMailer still belongs to Mail, its only implementation, wherever it is declared.
-        Assert.Contains(dump.Entries("projectReference"), e => e.Group == "Shop" && e.Symbol == "Mail");
+        Assert.Equal(fold.Points("crossSectionFullService"), dump.Points("crossSectionFullService"));
+        Assert.Contains(dump.Entries("crossSectionFullService"), e => e.Group == "Shop" && e.Symbol == "Checkout" && e.Detail!.Contains("IMailer"));
         Assert.True(dump.Total >= fold.Total, $"dumping into Base scored {dump.Total} < folding {fold.Total}");
     }
 
