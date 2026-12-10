@@ -42,7 +42,7 @@ public static class OwnershipViolationsCommand
                 foreach (var project in solution.Projects)
                 {
                     // Skip test projects
-                    if (project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase))
+                    if (SolutionClassifier.IsTestProject(project))
                         continue;
 
                     var compilation = await project.GetCompilationAsync(cancellationToken);

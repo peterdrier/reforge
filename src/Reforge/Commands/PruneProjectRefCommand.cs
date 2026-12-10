@@ -114,7 +114,10 @@ public static class PruneProjectRefCommand
             pruned.AddRange(targets.Select(t => (group.Key, t)));
         }
 
-        return new TransformPlan(WithoutFlowedReferences(solution, declared, pruned), fileEdits);
+        var (verifiedSolution, downstreamViewBlocker) = await WithoutFlowedReferencesAsync(solution, declared, pruned, ct);
+        if (downstreamViewBlocker is not null)
+            return new TransformRefusal(downstreamViewBlocker);
+        return new TransformPlan(verifiedSolution, fileEdits);
     }
 
     /// <summary>
@@ -158,10 +161,11 @@ public static class PruneProjectRefCommand
     /// only had because MSBuild flowed it through one: one its declared graph reached before the
     /// prune and no longer does.
     /// </summary>
-    private static Solution WithoutFlowedReferences(Solution solution, Dictionary<string, HashSet<string>> declared,
-        List<(string From, string To)> pruned)
+    private static async Task<(Solution Solution, string? DownstreamViewBlocker)> WithoutFlowedReferencesAsync(
+        Solution solution, Dictionary<string, HashSet<string>> declared,
+        List<(string From, string To)> pruned, CancellationToken ct)
     {
-        if (pruned.Count == 0) return solution;
+        if (pruned.Count == 0) return (solution, null);
         var after = declared.ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value, PathComparer), PathComparer);
         foreach (var (from, to) in pruned) after[from].Remove(to);
 
@@ -171,11 +175,29 @@ public static class PruneProjectRefCommand
             var path = Path.GetFullPath(project.FilePath!);
             var lost = Reach(declared, path);
             lost.ExceptWith(Reach(after, path));
+            if (lost.Count == 0) continue;
+
+            var razorNames = SurfaceScoreEngine.RazorNames(project);
+            Compilation? compilation = razorNames.Count > 0 ? await project.GetCompilationAsync(ct) : null;
+
             foreach (var reference in project.ProjectReferences)
-                if (solution.GetProject(reference.ProjectId)?.FilePath is { } target && lost.Contains(Path.GetFullPath(target)))
-                    result = result.RemoveProjectReference(project.Id, reference);
+            {
+                if (solution.GetProject(reference.ProjectId) is not { FilePath: { } targetPath } targetProject) continue;
+                if (!lost.Contains(Path.GetFullPath(targetPath))) continue;
+
+                if (compilation is not null && razorNames.Count > 0)
+                {
+                    var targetAssembly = compilation.References
+                        .Select(compilation.GetAssemblyOrModuleSymbol)
+                        .OfType<IAssemblySymbol>()
+                        .FirstOrDefault(a => string.Equals(a.Name, targetProject.AssemblyName, StringComparison.Ordinal));
+                    if (targetAssembly is not null && NamedInViews(razorNames, compilation, targetAssembly))
+                        return (solution, $"Cannot prune reference(s): a Razor view in downstream project {project.Name} names {targetProject.AssemblyName}.");
+                }
+                result = result.RemoveProjectReference(project.Id, reference);
+            }
         }
-        return result;
+        return (result, null);
     }
 
     private static HashSet<string> Reach(Dictionary<string, HashSet<string>> graph, string from)

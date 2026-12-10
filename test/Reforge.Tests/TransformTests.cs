@@ -813,6 +813,54 @@ public class TransformTests
         Assert.Contains("+    public static int Use() => 3.Scale(2) + Scale(4, 5);", Assert.Single(report.Edits).Diff);
     }
 
+    [Fact]
+    public async Task RemoveParameter_SideEffectArgument_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Svc.cs", """
+            namespace App;
+            public class Svc
+            {
+                private int _n;
+                public void Save(int unused) { }
+                public void Use() => Save(_n++);
+            }
+            """)]));
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Svc.Save", "unused", Ct));
+
+        Assert.Contains("side effects", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task Rename_SymbolNamedInRazorView_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("Web", [("Card.cs", "namespace Web;\npublic class Card { public string Title { get; set; } = \"\"; }\n")]));
+        File.WriteAllText(Path.Combine(box.Dir, "Web", "Index.cshtml"), "@model Web.Card\n<h1>@Model.Title</h1>\n");
+
+        var report = await RunAsync(box, s => RenameCommand.PlanAsync(s, "Card.Title", "Heading", Ct));
+
+        Assert.Contains("Razor view", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task Prune_TransitiveReferenceNamedInDownstreamRazorView_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(
+            new SandboxProject("Models", [("Card.cs", "namespace Models;\npublic class Card { public string Title => \"\"; }\n")]),
+            new SandboxProject("Lib", [("Helper.cs", "namespace Lib;\npublic class Helper { public int One() => 1; }\n")], References: ["Models"]),
+            new SandboxProject("Site", [("Program.cs", "namespace Site;\npublic class Startup { public int Run() => new Lib.Helper().One(); }\n")],
+                References: ["Lib", "Models"], Declares: ["Lib"]));
+        File.WriteAllText(Path.Combine(box.Dir, "Site", "Index.cshtml"), "@model Models.Card\n");
+
+        var report = await RunAsync(box, s => PruneProjectRefCommand.PlanAsync(s, projectName: null, Ct));
+
+        Assert.Contains("Razor view", report.Message);
+        Assert.Contains("Site", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

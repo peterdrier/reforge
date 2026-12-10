@@ -59,9 +59,29 @@ public static class RenameCommand
                 return new TransformRefusal($"'{symbol.ToDisplayString()}' is declared outside this solution.");
             if (symbol.Name == newName)
                 return new TransformRefusal($"'{symbol.ToDisplayString()}' is already named '{newName}'.");
+            if (RazorViewBlocker(solution, symbol) is { } viewBlocker)
+                return new TransformRefusal(viewBlocker);
 
             var options = new SymbolRenameOptions(RenameOverloads: false, RenameInStrings: false, RenameInComments: false, RenameFile: false);
             return new TransformPlan(await Renamer.RenameSymbolAsync(solution, symbol, options, newName, ct));
         });
+    }
+
+    private static string? RazorViewBlocker(Solution solution, ISymbol symbol)
+    {
+        if (symbol.Kind is SymbolKind.Local or SymbolKind.Parameter || symbol.DeclaredAccessibility == Accessibility.Private)
+            return null;
+        var assemblyName = symbol.ContainingAssembly?.Name;
+        if (assemblyName is null) return null;
+        var viewName = symbol is IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { } type } ? type.Name : symbol.Name;
+        var graph = solution.GetProjectDependencyGraph();
+        var own = solution.Projects.Where(p => p.AssemblyName == assemblyName).ToList();
+        var dependents = own.SelectMany(p => graph.GetProjectsThatTransitivelyDependOnThisProject(p.Id))
+            .Select(solution.GetProject).OfType<Project>();
+        var viewer = own.Concat(dependents).DistinctBy(p => p.FilePath)
+            .FirstOrDefault(p => SurfaceScoreEngine.RazorNames(p).Contains(viewName));
+        return viewer is null
+            ? null
+            : $"Cannot rename '{symbol.ToDisplayString()}': a Razor view in {viewer.Name} names '{viewName}', and views are outside the compilation.";
     }
 }

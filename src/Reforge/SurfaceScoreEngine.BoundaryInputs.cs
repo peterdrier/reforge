@@ -111,7 +111,7 @@ public sealed partial class SurfaceScoreEngine
 
         foreach (var project in solution.Projects)
         {
-            if (project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase)) continue;
+            if (SolutionClassifier.IsTestProject(project)) continue;
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
 

@@ -79,10 +79,13 @@ public static class RemoveParameterCommand
         if (uses.Count > 0)
             return new TransformRefusal($"Cannot remove '{parameterName}': it is still used at {string.Join(", ", uses)}. Remove those uses first.");
 
-        var (calls, unrewritable) = await CallsAsync(solution, related, parameter, ct);
+        var (calls, unrewritable, sideEffects) = await CallsAsync(solution, related, parameter, ct);
         if (unrewritable.Count > 0)
             return new TransformRefusal(
                 $"Cannot remove '{parameterName}': '{method.Name}' is used where its arguments cannot be rewritten (method group or implicit call) at {string.Join(", ", unrewritable)}.");
+        if (sideEffects.Count > 0)
+            return new TransformRefusal(
+                $"Cannot remove '{parameterName}': call-site argument(s) may have side effects and cannot be safely discarded at {string.Join(", ", sideEffects)}.");
 
         // Nodes are found again by span in one root per document: a recoverable tree can hand out
         // a fresh root, so nodes from separate lookups are not the same instances.
@@ -166,11 +169,12 @@ public static class RemoveParameterCommand
     /// Every invocation of a related method with the indices of the arguments bound to the
     /// parameter, and the references that are not invocations (nameof and doc crefs aside).
     /// </summary>
-    private static async Task<(List<Call> Calls, List<string> Unrewritable)> CallsAsync(
+    private static async Task<(List<Call> Calls, List<string> Unrewritable, List<string> SideEffects)> CallsAsync(
         Solution solution, List<IMethodSymbol> related, IParameterSymbol parameter, CancellationToken ct)
     {
         var calls = new List<Call>();
         var unrewritable = new List<string>();
+        var sideEffects = new List<string>();
         var seen = new HashSet<(DocumentId, TextSpan)>();
 
         foreach (var method in related)
@@ -201,10 +205,38 @@ public static class RemoveParameterCommand
                         : null;
                     var remove = BoundArguments(invocation.ArgumentList, called, parameter);
                     if (remove.Count > 0)
+                    {
+                        foreach (var index in remove)
+                        {
+                            var expr = invocation.ArgumentList.Arguments[index].Expression;
+                            if (!IsSafeToDiscard(expr, model, ct))
+                                sideEffects.Add($"{where} ({expr})");
+                        }
                         calls.Add(new Call(reference.Document.Id, invocation.ArgumentList.Span, remove));
+                    }
                 }
 
-        return (calls, unrewritable);
+        return (calls, unrewritable, sideEffects);
+    }
+
+    /// <summary>
+    /// Whether discarding <paramref name="expression"/> is guaranteed not to drop observable side
+    /// effects or exceptions: compile-time constants, defaults, typeof/sizeof/this/base, locals,
+    /// parameters, and direct/this-qualified field reads.
+    /// </summary>
+    private static bool IsSafeToDiscard(ExpressionSyntax expression, SemanticModel? model, CancellationToken ct)
+    {
+        while (expression is ParenthesizedExpressionSyntax p) expression = p.Expression;
+        if (expression is LiteralExpressionSyntax or DefaultExpressionSyntax or TypeOfExpressionSyntax
+            or SizeOfExpressionSyntax or ThisExpressionSyntax or BaseExpressionSyntax)
+            return true;
+        if (model is null) return false;
+        if (model.GetConstantValue(expression, ct).HasValue) return true;
+        if (expression is IdentifierNameSyntax id)
+            return model.GetSymbolInfo(id, ct).Symbol is ILocalSymbol or IParameterSymbol or IFieldSymbol;
+        if (expression is MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax or BaseExpressionSyntax } ma)
+            return model.GetSymbolInfo(ma, ct).Symbol is IFieldSymbol;
+        return false;
     }
 
     /// <summary>The invocation whose callee <paramref name="name"/> is: <c>M()</c>, <c>x.M()</c>, <c>x?.M()</c>, <c>M&lt;T&gt;()</c>.</summary>
