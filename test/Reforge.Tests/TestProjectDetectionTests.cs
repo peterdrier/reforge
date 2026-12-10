@@ -105,6 +105,25 @@ public sealed class TestProjectDetectionTests : IDisposable
     }
 
     [Fact]
+    public void ConditionedPackageReference_IsNotDecisiveTestEvidence()
+    {
+        var project = Project("App.Core", Csproj("""
+            <PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup>
+            <ItemGroup Condition="'$(EnableTests)' == 'true'">
+              <PackageReference Include="xunit" Version="2.9.0" />
+            </ItemGroup>
+            """));
+        Assert.False(SolutionClassifier.IsTestProject(project));
+    }
+
+    [Theory]
+    [InlineData("app.tests(net8.0)")]
+    [InlineData("APP.TESTS(net10.0)")]
+    [InlineData("app.specs(net8.0)")]
+    public void LowercaseOrUppercaseTestName_WithTargetFrameworkSuffix_IsTest(string name) =>
+        Assert.True(SolutionClassifier.IsTestProject(Project(name)));
+
+    [Fact]
     public void LastLiteralDeclarationWins_PropertyValuesIgnored()
     {
         Assert.False(SolutionClassifier.IsTestProject(Project("App.Tests", Csproj("""

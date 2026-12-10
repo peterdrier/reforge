@@ -68,13 +68,13 @@ public static class SolutionClassifier
 
     /// <summary>A test word in a project name, as <see cref="IsTestProject"/> defines one.</summary>
     private static readonly Regex TestWord = new(
-        @"(?:Test|Spec)s?(?![a-z])|(?i:(?:^|[._-])(?:test|spec)s?(?:$|[._-]))", RegexOptions.CultureInvariant);
+        @"(?:Test|Spec)s?(?![a-z])|(?i:(?:^|[._-])(?:test|spec)s?(?:$|[._(-]))", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// What the project file says: its own <c>&lt;IsTestProject&gt;</c> when set unconditionally to a
     /// literal, the last setting winning as in MSBuild (conditioned or property-valued ones are left
-    /// to the name rather than half-evaluated), and whether it uses a test framework package or SDK.
-    /// Nothing for a project with no file on disk.
+    /// to the name rather than half-evaluated), and whether it unconditionally uses a test framework
+    /// package or SDK. Nothing for a project with no file on disk.
     /// </summary>
     private static (bool? Declared, bool FrameworkPackage) ProjectFileEvidence(string? projectFile)
     {
@@ -84,13 +84,15 @@ public static class SolutionClassifier
         catch (XmlException) { return (null, false); }
 
         var declared = elements
-            .Where(e => e.Name.LocalName == "IsTestProject"
-                        && e.AncestorsAndSelf().All(a => a.Attribute("Condition") is null
-                                                         && a.Name.LocalName is not ("Choose" or "When" or "Otherwise" or "Target")))
+            .Where(e => e.Name.LocalName == "IsTestProject" && IsUnconditional(e))
             .Select(e => bool.TryParse(e.Value.Trim(), out var value) ? value : (bool?)null)
             .LastOrDefault(v => v is not null);
-        return (declared, elements.Any(UsesTestFramework));
+        return (declared, elements.Any(e => IsUnconditional(e) && UsesTestFramework(e)));
     }
+
+    private static bool IsUnconditional(XElement element) =>
+        element.AncestorsAndSelf().All(a => a.Attribute("Condition") is null
+                                            && a.Name.LocalName is not ("Choose" or "When" or "Otherwise" or "Target"));
 
     private static bool UsesTestFramework(XElement element) => element.Name.LocalName switch
     {
