@@ -527,7 +527,7 @@ public static class ImplementationComplexity
         {
             if (!selectors.IsReferencedIn(access.ArgumentList)) continue;
             if (DelegateTable(access.Expression, body, model) is not { } table) continue;
-            var tableModel = model.Compilation.GetSemanticModel(table.Initializer.SyntaxTree);
+            if (SemanticModelFor(table.Initializer.SyntaxTree, model.Compilation) is not { } tableModel) continue;
             var arms = TableArms(table.Initializer)
                 .Select(a => new Arm(a.ChildNodes().ToList(), table.Nesting + 1))
                 .ToList();
@@ -535,6 +535,33 @@ public static class ImplementationComplexity
         }
 
         return best;
+    }
+
+    /// <summary>
+    /// Resolves a semantic model for <paramref name="tree"/> from <paramref name="compilation"/> or
+    /// any source project reachable through its <see cref="CompilationReference"/> graph. Returns
+    /// <c>null</c> if the tree does not belong to any reachable compilation.
+    /// </summary>
+    private static SemanticModel? SemanticModelFor(SyntaxTree tree, Compilation compilation)
+    {
+        if (compilation.ContainsSyntaxTree(tree))
+            return compilation.GetSemanticModel(tree);
+
+        var seen = new HashSet<Compilation> { compilation };
+        var queue = new Queue<Compilation>();
+        queue.Enqueue(compilation);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var reference in current.References)
+            {
+                if (reference is not CompilationReference cr || !seen.Add(cr.Compilation)) continue;
+                if (cr.Compilation.ContainsSyntaxTree(tree))
+                    return cr.Compilation.GetSemanticModel(tree);
+                queue.Enqueue(cr.Compilation);
+            }
+        }
+        return null;
     }
 
     /// <summary>

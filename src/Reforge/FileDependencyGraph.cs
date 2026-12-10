@@ -72,6 +72,7 @@ public sealed class FileDependencyGraph
         // Pass 1 — collect all prod files, assign indices, and for each source-declared
         // symbol record which file its primary declaration lives in.
         var fileIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seenTestFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new List<string>();
         var assemblies = new List<string>();
         var loc = new List<int>();
@@ -84,11 +85,13 @@ public sealed class FileDependencyGraph
         // Track (project, tree, model) tuples for pass 2 reference scan.
         var prodTrees = new List<(Project Project, SyntaxTree Tree, SemanticModel Model)>();
 
+        // Walk every project copy so target-specific files from multi-targeted projects are
+        // preserved; shared files deduplicate by normalized path in both branches.
         foreach (var project in solution.Projects)
         {
             if (ct.IsCancellationRequested) break;
 
-            bool isTest = IsTestProject(project);
+            bool isTest = SolutionClassifier.IsTestProject(project);
 
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
@@ -98,20 +101,21 @@ public sealed class FileDependencyGraph
                 var path = tree.FilePath ?? "";
                 if (IsExcludedPath(path)) continue;
 
-                var relativeLines = CountNonBlankLines(await tree.GetTextAsync(ct));
+                var normalized = LocationHelper.NormalizePath(path, solutionDir);
 
                 if (isTest)
                 {
-                    totalTestLoc += relativeLines;
+                    if (!seenTestFiles.Add(normalized)) continue;
+                    totalTestLoc += CountNonBlankLines(await tree.GetTextAsync(ct));
                     testFileCount++;
                     continue;
                 }
 
-                var normalized = LocationHelper.NormalizePath(path, solutionDir);
-
-                // Multi-project solutions compile the same file twice when projects
-                // reference each other; only register once.
+                // Multi-project / multi-target solutions compile the same file more than once;
+                // only register it once.
                 if (fileIndex.ContainsKey(normalized)) continue;
+
+                var relativeLines = CountNonBlankLines(await tree.GetTextAsync(ct));
 
                 int idx = files.Count;
                 fileIndex[normalized] = idx;
@@ -179,7 +183,9 @@ public sealed class FileDependencyGraph
                 };
                 if (target is null) continue;
 
-                if (symbolToFile.TryGetValue(target, out var dstIdx) && dstIdx != srcIdx)
+                if (!symbolToFile.TryGetValue(target, out var dstIdx))
+                    symbolToFile[target] = dstIdx = DeclaringFile(target);
+                if (dstIdx >= 0 && dstIdx != srcIdx)
                 {
                     if (adj[srcIdx].Add(dstIdx))
                         revAdj[dstIdx].Add(srcIdx);
@@ -187,17 +193,22 @@ public sealed class FileDependencyGraph
             }
         }
 
+        // A symbol pass 1 did not register, found by where it is declared: a multi-targeted project is
+        // one set of files but a compilation per target, and a consumer binds to whichever copy it
+        // references, which need not be the copy registered. -1 when no graph file declares it.
+        int DeclaringFile(ISymbol type)
+        {
+            foreach (var location in type.Locations)
+                if (location.SourceTree?.FilePath is { Length: > 0 } path
+                    && fileIndex.TryGetValue(LocationHelper.NormalizePath(path, solutionDir), out var idx))
+                    return idx;
+            return -1;
+        }
+
         int totalProdLoc = 0;
         foreach (var l in loc) totalProdLoc += l;
 
         return new FileDependencyGraph(files, assemblies, adj, revAdj, loc, totalProdLoc, totalTestLoc, testFileCount, classCount, interfaceCount);
-    }
-
-    private static bool IsTestProject(Project project)
-    {
-        if (project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase)) return true;
-        if (project.Name.Contains("Spec", StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
     }
 
     private static bool IsExcludedPath(string path)

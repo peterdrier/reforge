@@ -1,10 +1,11 @@
 using System.CommandLine;
+using System.Text;
 
 namespace Reforge.Commands;
 
 public static class SkillCommand
 {
-    private const string SkillText = """
+    private const string Intro = """
         # Reforge — Roslyn Semantic Query CLI
 
         You have access to `reforge`, a CLI that answers code structure questions about C# solutions
@@ -23,55 +24,9 @@ public static class SkillCommand
         - Find method parameters matching patterns (e.g., all `bool isAdmin` params)
         - Understand type hierarchies (implementations, inheritors)
 
-        ## Commands
+        """;
 
-        ### Finding references and callers
-        ```
-        reforge references <symbol>              # All references to any symbol, solution-wide
-        reforge callers <method>                  # Direct callers of a method
-        reforge call-chain <method> [--depth N]   # Transitive callers (default depth 5)
-        ```
-
-        ### Understanding types
-        ```
-        reforge members <type>                    # All members with signatures and visibility
-        reforge implementations <interface>       # Types implementing an interface
-        reforge inheritors <type>                 # Types deriving from a base class
-        ```
-
-        ### Dependency analysis
-        ```
-        reforge dependencies <class>              # What a class depends on (ctor, fields, props)
-        reforge injected <type>                   # Who injects this type via constructor
-        ```
-
-        ### Usage analysis
-        ```
-        reforge usages <type> [--in <namespace>]  # Where a type is used, categorized by usage kind
-        reforge parameters [--name X] [--type Y]  # Find parameters matching name/type patterns
-        ```
-
-        ### Service ownership analysis
-        ```
-        reforge dbset-usage <class>                        # Which DbSet properties a service accesses
-        reforge ownership-violations --owner X --tables Y  # Who accesses tables they don't own
-        reforge service-map [--namespace N]                 # Bird's-eye: each service's tables + interfaces
-        ```
-
-        ### Code health and auditing
-        ```
-        reforge health [--top N] [--namespace N]            # Rank types by refactoring risk (coupling, complexity, cohesion)
-        reforge audit-auth                                  # Controller actions missing [Authorize] or [ValidateAntiForgeryToken]
-        reforge audit-cache [--cache-method M]              # SaveChangesAsync without cache eviction
-        reforge audit-immutable --types X,Y                 # Mutations on append-only entities (Remove, Update, property sets)
-        reforge audit-ef                                    # EF Core pitfalls: sentinel defaults, string enums, interpolation in LINQ
-        reforge audit-surface <type>                        # Per-method caller counts (prod/test); body shape for classes
-        reforge audit-downstream <class>                    # Per-method outbound: dependency calls, DbSet read/write, external IO
-        reforge surface-score [--group X] [--top N]         # Solution-wide score: durable surface + dependency use + implementation shape
-                              [--config path] [--list-groups]
-                              [--format compact|markdown|json]
-        ```
-
+    private const string Guide = """
         ### Surface score config — `reforge.surface-score.json`
 
         **Sections are assemblies, not config.** A type belongs to the section of its containing
@@ -258,8 +213,9 @@ public static class SkillCommand
         ## Options
 
         ```
-        --solution <path>          # Explicit solution path. If omitted, searches upward for .slnx/.sln
-        --format <Compact|Json>    # Output format (default: Compact)
+        --solution <path>                 # Explicit solution path. If omitted, searches upward for .slnx/.sln
+        --format <compact|json|markdown>  # Output format (default: compact; markdown: surface-score, section-shape)
+        --limit <n>                       # Maximum number of results to return
         ```
 
         ## Output Format
@@ -335,6 +291,20 @@ public static class SkillCommand
         the server predates your client: run `reforge stop` and restart `reforge serve`. Until you
         do, commands still work — they just take the slow cold path.
 
+        ## MCP Server
+
+        `reforge mcp --solution path/to/Solution.slnx` serves every query command above as an MCP
+        tool over stdio (`reforge_references`, `reforge_surface_score`, … — hyphens become
+        underscores), answered from a hot workspace that tracks file changes like `reforge serve`.
+        Each tool's parameters are the command's own arguments and options; `format` defaults to
+        `json`. Register it once:
+
+        ```
+        claude mcp add reforge -- reforge mcp --solution /abs/path/Solution.slnx
+        ```
+
+        The handshake answers immediately; the first tool call waits for the workspace to load.
+
         ## Contributing Suggestions
 
         Reforge is built by AI assistants, for AI assistants. If you notice a gap — a query you
@@ -353,10 +323,57 @@ public static class SkillCommand
 
         command.SetAction((parseResult, cancellationToken) =>
         {
-            Console.WriteLine(SkillText);
+            Console.WriteLine(Render());
             return Task.CompletedTask;
         });
 
         return command;
+    }
+
+    /// <summary>
+    /// The guide. Its command list is generated from <see cref="CommandRegistry"/> — names,
+    /// arguments, options and descriptions — because this document is how an agent learns the
+    /// tool, and the hand-kept list it replaced had already lost three working commands.
+    /// </summary>
+    internal static string Render()
+    {
+        // Throwaway root options: the factories need them, and the guide describes the root's own
+        // options in prose below rather than repeating them on every line.
+        var options = new CommandOptions(
+            new Option<string?>("--solution"), new Option<OutputFormat>("--format"), new Option<int?>("--limit"));
+
+        var text = new StringBuilder(Intro).AppendLine().AppendLine()
+            .AppendLine("## Commands").AppendLine()
+            .AppendLine("`reforge <command> --help` describes every option.");
+
+        foreach (var category in CommandRegistry.Specs.GroupBy(s => s.Category))
+        {
+            text.AppendLine().AppendLine($"### {category.Key}");
+            foreach (var spec in category)
+            {
+                var command = CommandRegistry.Create(spec.Name, options);
+                text.AppendLine($"- `{Usage(command)}` — {command.Description}");
+            }
+        }
+
+        return text.AppendLine().Append(Guide).ToString();
+    }
+
+    private static string Usage(Command command)
+    {
+        var parts = new List<string> { "reforge", command.Name };
+        foreach (var argument in command.Arguments.Where(a => !a.Hidden))
+            parts.Add(argument.Arity.MinimumNumberOfValues > 0 ? $"<{argument.Name}>" : $"[<{argument.Name}>]");
+
+        foreach (var option in command.Options.Where(o => !o.Hidden))
+        {
+            var type = Nullable.GetUnderlyingType(option.ValueType) ?? option.ValueType;
+            var token = type == typeof(bool)
+                ? option.Name
+                : $"{option.Name} <{option.HelpName ?? (type == typeof(int) ? "n" : "value")}>";
+            parts.Add(option.Required ? token : $"[{token}]");
+        }
+
+        return string.Join(' ', parts);
     }
 }

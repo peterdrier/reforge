@@ -107,10 +107,11 @@ public static class SnapshotAnalyzer
         int classLocMax = 0;
         string classLocMaxName = "";
 
+        var seenTrees = new HashSet<string>(SolutionWalker.PathComparer);
         foreach (var project in solution.Projects)
         {
             if (ct.IsCancellationRequested) break;
-            if (IsTestProject(project)) continue;
+            if (SolutionClassifier.IsTestProject(project)) continue;
 
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
@@ -119,6 +120,7 @@ public static class SnapshotAnalyzer
             {
                 var path = tree.FilePath ?? "";
                 if (IsExcludedPath(path)) continue;
+                if (path.Length > 0 && !seenTrees.Add(Path.GetFullPath(path))) continue;
 
                 var root = await tree.GetRootAsync(ct);
 
@@ -219,10 +221,6 @@ public static class SnapshotAnalyzer
         }
         return "?";
     }
-
-    private static bool IsTestProject(Project project) =>
-        project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase) ||
-        project.Name.Contains("Spec", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsExcludedPath(string path)
     {

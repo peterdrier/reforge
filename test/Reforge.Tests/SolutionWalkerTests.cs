@@ -25,7 +25,7 @@ public class SolutionWalkerTests
         Assert.NotEmpty(seen);
         Assert.All(seen, d =>
         {
-            Assert.False(SolutionWalker.IsTestProject(d.Project));
+            Assert.False(SolutionClassifier.IsTestProject(d.Project));
             Assert.NotNull(d.Root);
             Assert.NotNull(d.Model);
             // The model must belong to the document it was yielded with, or every call site that

@@ -306,12 +306,44 @@ public static class MethodBehaviourAnalyzer
                 PostfixUnaryExpressionSyntax u when u.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression => u.Operand,
                 ArgumentSyntax { RefKindKeyword.RawKind: (int)SyntaxKind.RefKeyword or (int)SyntaxKind.OutKeyword } arg
                     when !IsLazyInitialization(arg) => arg.Expression,
-                InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax ma } when MutatingCalls.Contains(ma.Name.Identifier.Text) => ma.Expression,
+                InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax ma } inv
+                    when MutatingCalls.Contains(ma.Name.Identifier.Text) && IsMutatingInstanceCall(inv, ma, model) => ma.Expression,
                 _ => null
             };
             if (target is not null && ReachesOwnState(target, owner, model)) return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Filters out pure methods that share a name with <see cref="MutatingCalls"/> — e.g.
+    /// <c>Enumerable.Reverse()</c>, <c>ImmutableList&lt;T&gt;.Add(...)</c>, <c>string.Insert</c>, or
+    /// <c>DateTime.Add</c> — so reads on instance fields are not misclassified as mutations.
+    /// </summary>
+    private static bool IsMutatingInstanceCall(
+        InvocationExpressionSyntax invocation, MemberAccessExpressionSyntax memberAccess, SemanticModel model)
+    {
+        var method = model.GetSymbolInfo(invocation).Symbol as IMethodSymbol
+            ?? model.GetSymbolInfo(memberAccess).Symbol as IMethodSymbol;
+        if (method is null) return true;
+
+        var containing = method.ContainingType;
+        if (containing is null) return true;
+
+        if (containing.SpecialType is SpecialType.System_String or SpecialType.System_DateTime or SpecialType.System_Decimal)
+            return false;
+
+        var ns = containing.ContainingNamespace?.ToDisplayString();
+        if (ns == "System.Linq")
+            return false;
+
+        if (ns == "System.Collections.Immutable" && containing.Name != "Builder")
+            return false;
+
+        if (ns == "System" && containing.Name is "DateTimeOffset" or "TimeSpan" or "DateOnly" or "TimeOnly" or "String")
+            return false;
+
+        return true;
     }
 
     /// <summary><c>LazyInitializer.EnsureInitialized(ref _field, …)</c>: the <c>??=</c> of thread-safe code.</summary>
