@@ -71,7 +71,7 @@ public class LateralMoveTests
         ("another public type", Service("", "GateLateralRules.Classify(id)")
             + $"\npublic static class GateLateralRules\n{{\n    public static int Classify(int id)\n{Body}\n}}\n"),
         ("local function", Service("", localHelper: $"int Classify(int id)\n{Body}")),
-        ("lambda in a local", Service("", "classify(id)").Replace("int total = 0;\n        foreach",
+        ("lambda in a local", Service("", "classify(id)").ReplaceLineEndings("\n").Replace("int total = 0;\n        foreach",
             $"int total = 0;\n        Func<int, int> classify = id =>\n{Body};\n        foreach")),
         ("delegate field", Service($"private static readonly Func<int, int> Classify = id =>\n{Body};")),
         ("event initializer", Service($"private static event Func<int, int> Classify = id =>\n{Body};")),

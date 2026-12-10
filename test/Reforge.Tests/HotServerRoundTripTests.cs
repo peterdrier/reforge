@@ -265,7 +265,7 @@ public class HotServerRoundTripTests : IClassFixture<HotSampleServerFixture>
         { ["members", "UserService"], "members of SampleSolution.Services.UserService" },
         { ["dependencies", "UserService"], "dependencies of SampleSolution.Services.UserService" },
         { ["injected", "IUserService"], "injected of SampleSolution.Core.Interfaces.IUserService" },
-        { ["inheritors", "DbContext"], "inheritors of SampleSolution.Core.Data.DbContext" },
+        { ["inheritors", "SampleSolution.Core.Data.DbContext"], "inheritors of SampleSolution.Core.Data.DbContext" },
         { ["call-chain", "BaseRepository.ExecuteQueryAsync"], "call-chain of SampleSolution.Services.Data.BaseRepository.ExecuteQueryAsync" },
         { ["usages", "IUserService"], "usages of SampleSolution.Core.Interfaces.IUserService" },
         { ["parameters", "--name", "isPrivileged"], "parameters of name~'isPrivileged'" },
