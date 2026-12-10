@@ -481,4 +481,49 @@ public class AntiGamingRegressionTests
 
         Assert.Empty(report.Entries("parameterBagInput"));
     }
+
+    [Fact]
+    public async Task ImplementationInheritingInterfaceBehaviorFromBase_IsNotDiscardedAsStub()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            namespace App.Core;
+            public interface IClock { DateTime Now(); }
+            public class ClockBase { public DateTime Now() => DateTime.UtcNow; }
+            public sealed class LiveClock : IClock { public DateTime Now() => DateTime.UtcNow; }
+            public sealed class InheritedClock : ClockBase, IClock { }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Empty(report.Entries("oneImplementationInterface"));
+    }
+
+    [Fact]
+    public async Task ParameterBag_MutatingCollectionArgument_IsNotCharged()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            using System.Collections.Generic;
+            namespace App.Core;
+            public sealed record BookingInput(int CamperId, int CabinId, DateOnly Arrives, DateOnly Departs)
+            {
+                public bool Apply(HashSet<int> selected) => selected.Add(CamperId);
+            }
+            public sealed class BookingService
+            {
+                public bool Book(BookingInput input, HashSet<int> seen) => input.Apply(seen);
+            }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Empty(report.Entries("parameterBagInput"));
+    }
 }

@@ -197,6 +197,7 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     private static bool IsUnusedStub(INamedTypeSymbol cls, IReadOnlyList<Compilation> production)
     {
+        if (cls.BaseType is { SpecialType: not SpecialType.System_Object }) return false;
         if (cls.ContainingAssembly is not ISourceAssemblySymbol { Compilation: var compilation }) return false;
         foreach (var member in cls.GetMembers())
         {

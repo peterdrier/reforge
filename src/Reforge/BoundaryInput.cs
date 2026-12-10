@@ -157,8 +157,14 @@ public static class BoundaryInput
         if (target.Locations.Any(l => l.IsInSource)
             || (target.MethodKind != MethodKind.Constructor && target.ReturnsVoid))
             return false;
-        return target.ContainingNamespace?.ToDisplayString() is { } ns && PureNamespaces.Contains(ns)
-            && !(ns == "System" && EffectfulSystemTypes.Contains(target.ContainingType?.Name ?? ""));
+        var ns = target.ContainingNamespace?.ToDisplayString();
+        if (ns is null || !PureNamespaces.Contains(ns)) return false;
+        if (ns == "System" && EffectfulSystemTypes.Contains(target.ContainingType?.Name ?? "")) return false;
+        if (ns is "System.Collections.Generic" or "System.Collections.Concurrent" or "System.Collections"
+            && target.MethodKind != MethodKind.Constructor
+            && MethodBehaviourAnalyzer.IsMutatingCollectionCallName(target.Name))
+            return false;
+        return true;
     }
 
     private static bool OverridesObjectMember(IMethodSymbol m)
