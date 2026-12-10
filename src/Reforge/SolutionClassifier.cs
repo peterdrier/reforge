@@ -84,7 +84,9 @@ public static class SolutionClassifier
         catch (XmlException) { return (null, false); }
 
         var declared = elements
-            .Where(e => e.Name.LocalName == "IsTestProject" && e.AncestorsAndSelf().All(a => a.Attribute("Condition") is null))
+            .Where(e => e.Name.LocalName == "IsTestProject"
+                        && e.AncestorsAndSelf().All(a => a.Attribute("Condition") is null
+                                                         && a.Name.LocalName is not ("Choose" or "When" or "Otherwise" or "Target")))
             .Select(e => bool.TryParse(e.Value.Trim(), out var value) ? value : (bool?)null)
             .LastOrDefault(v => v is not null);
         return (declared, elements.Any(UsesTestFramework));

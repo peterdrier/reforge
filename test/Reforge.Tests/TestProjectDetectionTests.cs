@@ -89,6 +89,22 @@ public sealed class TestProjectDetectionTests : IDisposable
     }
 
     [Fact]
+    public void ChooseOtherwiseDeclaration_IsTreatedAsConditional()
+    {
+        var project = Project("App.Tests", Csproj("""
+            <Choose>
+              <When Condition="'$(RUN_ALL)' == '1'">
+                <PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup>
+              </When>
+              <Otherwise>
+                <PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup>
+              </Otherwise>
+            </Choose>
+            """));
+        Assert.True(SolutionClassifier.IsTestProject(project));
+    }
+
+    [Fact]
     public void LastLiteralDeclarationWins_PropertyValuesIgnored()
     {
         Assert.False(SolutionClassifier.IsTestProject(Project("App.Tests", Csproj("""
