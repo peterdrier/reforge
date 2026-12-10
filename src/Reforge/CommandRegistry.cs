@@ -24,9 +24,10 @@ public sealed record CommandOptions(
 /// the server (and the MCP server) registers it. Ineligible commands are the ones that cannot
 /// meaningfully run inside a server process: <c>serve</c> and <c>mcp</c> would nest a server,
 /// <c>stop</c> would kill the one being used, <c>install</c> and <c>request</c> write outside the
-/// repo, <c>skill</c> just prints a document, and the transforms write source files the server's
-/// cached solution would then no longer match. Registering an ineligible command on the server is
-/// not merely useless — the client never relays it, so the registration is unreachable.
+/// repo, <c>skill</c> just prints a document, <c>history</c> builds other commits rather than
+/// the loaded workspace, and the transforms write source files the server's cached solution would
+/// then no longer match. Registering an ineligible command on the server is not merely useless —
+/// the client never relays it, so the registration is unreachable.
 /// </param>
 /// <param name="Category">The <c>reforge skill</c> heading this command is listed under.</param>
 public sealed record CommandSpec(string Name, bool RelayEligible, string Category);
@@ -95,6 +96,9 @@ public static class CommandRegistry
         new("narrow-visibility", RelayEligible: false, Transforms),
         new("prune-project-ref", RelayEligible: false, Transforms),
         new("remove-parameter", RelayEligible: false, Transforms),
+
+        // History — builds other commits in worktrees and runs child processes; never relayed
+        new("history", RelayEligible: false, Health),
 
         new("skill", RelayEligible: false, Setup),
         new("install", RelayEligible: false, Setup),
@@ -244,6 +248,8 @@ public static class CommandRegistry
         "narrow-visibility" => NarrowVisibilityCommand.Create(o.Solution, o.Format),
         "prune-project-ref" => PruneProjectRefCommand.Create(o.Solution, o.Format),
         "remove-parameter" => RemoveParameterCommand.Create(o.Solution, o.Format),
+
+        "history" => HistoryCommand.Create(o.Solution, o.Format, o.Limit),
 
         "skill" => SkillCommand.Create(),
         "install" => InstallCommand.Create(),
