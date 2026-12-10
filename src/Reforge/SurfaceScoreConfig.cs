@@ -337,9 +337,13 @@ public sealed class SurfaceScoreConfig
                 // Dependency use. Coupling predicts later fixes beyond size better per point than
                 // any other surface measure; these weights put it near a tenth of a large total.
                 ["sameSectionReadService"] = 0,
+                // Two gaps are load-bearing. Full sits more than three reads and their unused
+                // surcharges above read, so adding a sibling read interface to narrow even one
+                // consumer pays. Concrete sits ten unused surcharges above full, so dropping an
+                // interface another section consumes never pays for a service of ten methods.
                 ["crossSectionReadInterface"] = 6,
-                ["crossSectionFullService"] = 24,
-                ["crossSectionConcreteService"] = 36,
+                ["crossSectionFullService"] = 28,
+                ["crossSectionConcreteService"] = 48,
                 ["crossSectionRepository"] = 75,
                 ["writeCapableInterfaceUsedReadOnly"] = 36,
                 // A floor per other section a project's code names, however it reaches it, waived
@@ -358,7 +362,10 @@ public sealed class SurfaceScoreConfig
                 ["booleanParameter"] = 3,
                 ["tupleReturn"] = 4,
                 ["optionsBag"] = 8,
-                ["oneImplementationInterface"] = 24, // priced with the dependency rules
+                // Below full minus read minus two unused surcharges: narrowing a full interface's
+                // last outside consumer switches this on for the interface left behind, and the
+                // narrowing still has to pay.
+                ["oneImplementationInterface"] = 12,
 
                 // Implementation-shape axis — implementation cost hiding behind the surface.
                 // Tracked on a separate scalar (implementationShapeTotal), never added into the
