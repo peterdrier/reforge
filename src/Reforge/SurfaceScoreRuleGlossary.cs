@@ -54,7 +54,7 @@ public static class SurfaceScoreRuleGlossary
         ["booleanParameter"] = "A public method has a boolean parameter, nullable or not (often a control flag that splits the method into hidden branches).",
         ["tupleReturn"] = "A public method's return type is a value tuple, a System.Tuple or a KeyValuePair.",
         ["optionsBag"] = "A public method takes a single parameter whose type aggregates many public properties or fields (heuristic: name ends in 'Options' with 4+ members, or any type with 6+).",
-        ["oneImplementationInterface"] = "A classified interface has exactly one class implementing it, private nested classes and closed constructions of a generic interface included.",
+        ["oneImplementationInterface"] = "A classified interface has exactly one class implementing it, private nested classes and closed constructions of a generic interface included. A stub (every member empty, constant or throwing, no base class) that no production code names does not count as a second implementation.",
 
         // Implementation-shape axis
         ["methodComplexity"] = "Every declaration that carries code (method, constructor, operator, computed property or accessor, delegate-valued field), whatever its accessibility, is charged for its own SonarSource cognitive complexity (&& and || runs count wherever they appear, not only in conditions): linearly up to a threshold (default 10), plus a tax on the excess that grows faster than it, so a method far past the threshold costs more than the same branching held in several methods near it.",

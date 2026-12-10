@@ -36,7 +36,7 @@ static async Task<int> RunAsync(string[] args)
 
     var formatOption = new Option<Reforge.OutputFormat>("--format")
     {
-        Description = "Output format (compact or json)",
+        Description = "Output format (compact, json or markdown)",
         DefaultValueFactory = _ => Reforge.OutputFormat.Compact,
         Recursive = true
     };
@@ -53,8 +53,8 @@ static async Task<int> RunAsync(string[] args)
     };
 
     // One list, shared with the hot server (ServeCommand). The cold path registers every command;
-    // the server registers only the relay-eligible ones. Phase 2 — Mechanical Transform commands
-    // will be added to CommandRegistry, not here.
+    // the server registers only the relay-eligible ones. New commands go in CommandRegistry, not
+    // here. --limit is not a root option: CommandRegistry attaches it to the commands that truncate.
     foreach (var command in CommandRegistry.CreateAll(new CommandOptions(solutionOption, formatOption, limitOption)))
         rootCommand.Add(command);
 
