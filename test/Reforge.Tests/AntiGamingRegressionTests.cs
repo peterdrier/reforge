@@ -114,4 +114,39 @@ public class AntiGamingRegressionTests
         Assert.Equal(1, report.Surface.ExportedReadMethods);
         Assert.Equal(1, report.Surface.ExportedWriteMethods);
     }
+
+    [Fact]
+    public async Task DelegateTableGuard_DoesNotSuppressActionDispatcher()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            using System.Collections.Generic;
+            namespace App.Core;
+            public class GuardedDispatcher
+            {
+                private readonly Dictionary<string, Action> _handlers = new()
+                {
+                    ["create"] = () => Create(),
+                    ["delete"] = () => Delete()
+                };
+
+                public void Run(string action)
+                {
+                    if (_handlers.ContainsKey(action))
+                        _handlers[action]();
+                }
+
+                private static void Create() { }
+                private static void Delete() { }
+            }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Contains(report.Entries("actionDispatcher"),
+            e => e.Symbol == "Run" && e.Detail is not null && e.Detail.Contains("GuardedDispatcher.Run"));
+    }
 }

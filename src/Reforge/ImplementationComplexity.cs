@@ -574,6 +574,14 @@ public static class ImplementationComplexity
         ExpressionSyntax table, SyntaxNode body, SemanticModel model)
     {
         var symbol = model.GetSymbolInfo(table).Symbol;
+        if (DelegateTableInitializer(symbol) is not { } init) return null;
+        return (init, init.SyntaxTree == body.SyntaxTree && body.Span.Contains(init.Span) ? NestingOf(init, body) : 0);
+    }
+
+    private static bool IsDelegateTableSymbol(ISymbol? symbol) => DelegateTableInitializer(symbol) is not null;
+
+    private static InitializerExpressionSyntax? DelegateTableInitializer(ISymbol? symbol)
+    {
         if (symbol is not (IFieldSymbol or IPropertySymbol or ILocalSymbol)) return null;
         foreach (var r in symbol.DeclaringSyntaxReferences)
         {
@@ -591,8 +599,7 @@ public static class ImplementationComplexity
                 InitializerExpressionSyntax i => i,
                 _ => null
             };
-            if (init is null || TableArms(init).Count < 2) continue;
-            return (init, init.SyntaxTree == body.SyntaxTree && body.Span.Contains(init.Span) ? NestingOf(init, body) : 0);
+            if (init is not null && TableArms(init).Count >= 2) return init;
         }
         return null;
     }
@@ -962,13 +969,18 @@ public static class ImplementationComplexity
                 .Any(id => model.GetSymbolInfo(id).Symbol switch
                 {
                     ILocalSymbol local => local.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var value }
-                        && value.DescendantNodesAndSelf().Any(n => n is InvocationExpressionSyntax
+                        && value.DescendantNodesAndSelf().Any(n => n is InvocationExpressionSyntax inv && !IsDelegateTableLookup(inv, model)
                             || n is IdentifierNameSyntax v && IsOwnState(model.GetSymbolInfo(v).Symbol, owner))),
                     var symbol => IsOwnState(symbol, owner),
                 });
 
+        private static bool IsDelegateTableLookup(InvocationExpressionSyntax inv, SemanticModel model)
+            => inv.Expression is MemberAccessExpressionSyntax ma
+               && IsDelegateTableSymbol(model.GetSymbolInfo(ma.Expression).Symbol);
+
         private static bool IsOwnState(ISymbol? symbol, INamedTypeSymbol owner)
             => symbol is IFieldSymbol { IsConst: false } or IPropertySymbol
+               && !IsDelegateTableSymbol(symbol)
                && SymbolEqualityComparer.Default.Equals(symbol.ContainingType.OriginalDefinition, owner.OriginalDefinition);
     }
 
