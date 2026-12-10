@@ -51,7 +51,11 @@ public interface ICampRequestService
 
 public sealed class CampRequestService : ICampRequestService
 {
-    public Task SubmitAsync(CampRegistrationRequest request, CancellationToken ct = default) => Task.CompletedTask;
+    public Task SubmitAsync(CampRegistrationRequest request, CancellationToken ct = default)
+    {
+        request.Validate();
+        return Task.CompletedTask;
+    }
 }
 
 /// <summary>
