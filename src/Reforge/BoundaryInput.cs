@@ -124,6 +124,8 @@ public static class BoundaryInput
                     return false;
                 case InvocationExpressionSyntax inv when !IsInertCall(model.GetSymbolInfo(inv).Symbol as IMethodSymbol, owner, visiting):
                     return false;
+                case BaseObjectCreationExpressionSyntax oc when !IsInertCall(model.GetSymbolInfo(oc).Symbol as IMethodSymbol, owner, visiting):
+                    return false;
             }
         }
         return true;
@@ -135,7 +137,9 @@ public static class BoundaryInput
         target = target.ReducedFrom ?? target;
         if (SymbolEqualityComparer.Default.Equals(target.ContainingType?.OriginalDefinition, owner.OriginalDefinition))
             return IsInert(target.OriginalDefinition, owner, visiting);
-        if (target.Locations.Any(l => l.IsInSource) || target.ReturnsVoid) return false;
+        if (target.Locations.Any(l => l.IsInSource)
+            || (target.MethodKind != MethodKind.Constructor && target.ReturnsVoid))
+            return false;
         return target.ContainingNamespace?.ToDisplayString() is { } ns && PureNamespaces.Contains(ns)
             && !(ns == "System" && EffectfulSystemTypes.Contains(target.ContainingType?.Name ?? ""));
     }

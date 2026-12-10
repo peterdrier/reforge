@@ -200,8 +200,23 @@ public sealed partial class SurfaceScoreEngine
         if (cls.ContainingAssembly is not ISourceAssemblySymbol { Compilation: var compilation }) return false;
         foreach (var member in cls.GetMembers())
         {
-            // Fields and properties hold nothing a member reads; their accessors are checked as methods.
-            if (member.IsImplicitlyDeclared || member is IFieldSymbol or IPropertySymbol) continue;
+            if (member.IsImplicitlyDeclared) continue;
+            if (member is IFieldSymbol or IPropertySymbol)
+            {
+                foreach (var r in member.DeclaringSyntaxReferences)
+                {
+                    if (!compilation.ContainsSyntaxTree(r.SyntaxTree)) return false;
+                    var init = r.GetSyntax() switch
+                    {
+                        PropertyDeclarationSyntax p => p.Initializer?.Value,
+                        VariableDeclaratorSyntax v => v.Initializer?.Value,
+                        _ => null
+                    };
+                    if (init is not null && !IsConstantValue(init, compilation.GetSemanticModel(r.SyntaxTree)))
+                        return false;
+                }
+                continue;
+            }
             if (member is not IMethodSymbol m) return false;
             foreach (var r in m.DeclaringSyntaxReferences)
             {

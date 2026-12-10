@@ -391,6 +391,7 @@ public class AntiGamingRegressionTests
     [InlineData("public void Touch() { }", true)]
     [InlineData("public void Validate() { if (CamperId <= 0) throw new ArgumentOutOfRangeException(nameof(CamperId)); }", false)]
     [InlineData("public string Label() => Labels.For(CamperId);", false)]
+    [InlineData("public System.IO.FileStream Open() => new System.IO.FileStream(\"x\", System.IO.FileMode.Open);", false)]
     public async Task ParameterBag_KeepsItsChargeUnlessAMethodDoesSomethingABagCannot(string method, bool fires)
     {
         var app = new AdhocProject(
@@ -416,5 +417,24 @@ public class AntiGamingRegressionTests
         var report = await AdhocProjects.ScoreAsync(app);
 
         Assert.Equal(fires, report.Entries("parameterBagInput").Any());
+    }
+
+    [Fact]
+    public async Task ImplementationWithNonConstantPropertyInitializer_IsNotDiscardedAsStub()
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            namespace App.Core;
+            public interface IClock { DateTime Now { get; } }
+            public sealed class LiveClock : IClock { public DateTime Now => DateTime.UtcNow; }
+            public sealed class SnapshotClock : IClock { public DateTime Now { get; } = DateTime.UtcNow; }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Empty(report.Entries("oneImplementationInterface"));
     }
 }
