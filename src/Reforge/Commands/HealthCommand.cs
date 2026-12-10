@@ -137,10 +137,6 @@ public static class HealthCommand
             total = reports.Count
         };
 
-        Console.WriteLine(JsonSerializer.Serialize(output, new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = true
-        }));
+        Console.WriteLine(JsonSerializer.Serialize(output, OutputFormatter.JsonOptions));
     }
 }

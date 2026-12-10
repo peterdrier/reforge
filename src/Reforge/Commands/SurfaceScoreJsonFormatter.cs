@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using static Reforge.Commands.SurfaceScoreView;
 
 namespace Reforge.Commands;
@@ -7,13 +6,6 @@ namespace Reforge.Commands;
 /// <summary>The <c>--format json</c> output of <c>surface-score</c>.</summary>
 internal static class SurfaceScoreJsonFormatter
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     /// <remarks>
     /// Contract: an external consumer reads <c>total</c>, <c>surfaceTotal</c>,
     /// <c>implementationShapeTotal</c>, <c>testTotal</c>, <c>byRule</c> and <c>edges</c> (always
@@ -236,7 +228,7 @@ internal static class SurfaceScoreJsonFormatter
             }).ToArray<object>())
         };
 
-        Console.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(payload, OutputFormatter.JsonOptionsIgnoreNull));
     }
 
     /// <summary>Null, and so left out of the JSON, when there is nothing in the list.</summary>
@@ -404,6 +396,6 @@ internal static class SurfaceScoreJsonFormatter
                 })
                 .ToArray()
         };
-        Console.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(payload, OutputFormatter.JsonOptionsIgnoreNull));
     }
 }

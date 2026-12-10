@@ -1,20 +1,12 @@
 using System.CommandLine;
 using System.Diagnostics;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
 
 namespace Reforge.Commands;
 
 public static class ServiceMapCommand
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
     {
         var namespaceOption = new Option<string?>("--namespace") { Description = "Filter services by namespace prefix" };
@@ -161,7 +153,7 @@ public static class ServiceMapCommand
                 total = services.Count,
                 totalBeforeLimit = totalBeforeLimit.Value
             };
-            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+            Console.WriteLine(JsonSerializer.Serialize(output, OutputFormatter.JsonOptionsIgnoreNull));
         }
         else
         {
@@ -178,7 +170,7 @@ public static class ServiceMapCommand
                 }).ToArray(),
                 total = services.Count
             };
-            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+            Console.WriteLine(JsonSerializer.Serialize(output, OutputFormatter.JsonOptionsIgnoreNull));
         }
     }
 

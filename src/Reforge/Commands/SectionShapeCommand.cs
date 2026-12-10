@@ -2,7 +2,6 @@ using System.CommandLine;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace Reforge.Commands;
 
@@ -15,13 +14,6 @@ namespace Reforge.Commands;
 /// </summary>
 public static class SectionShapeCommand
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption)
     {
         var configOption = new Option<string?>("--config")
@@ -151,7 +143,7 @@ public static class SectionShapeCommand
                 }
             }).ToArray()
         };
-        Console.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(payload, OutputFormatter.JsonOptionsIgnoreNull));
 
         static object? Dto(DtoAnchor? a) => a is null ? null : new { display = a.Display, paths = a.Paths };
         // `exported` names the population: the scoring passes charge exported types only.

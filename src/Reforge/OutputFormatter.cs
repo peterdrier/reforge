@@ -8,8 +8,8 @@ public enum OutputFormat
     Compact,
     Json,
     /// <summary>
-    /// Markdown — currently only honored by <c>surface-score</c>. Other commands fall back
-    /// to <see cref="Compact"/>.
+    /// Markdown — honored by <c>surface-score</c> and <c>section-shape</c>. Other commands fall
+    /// back to <see cref="Compact"/>.
     /// </summary>
     Markdown
 }
@@ -26,10 +26,16 @@ public record ResultEntry(
 
 public static class OutputFormatter
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    /// <summary>camelCase and indented: every command's <c>--format json</c>.</summary>
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
+        WriteIndented = true
+    };
+
+    /// <summary><see cref="JsonOptions"/>, leaving out null properties.</summary>
+    internal static readonly JsonSerializerOptions JsonOptionsIgnoreNull = new(JsonOptions)
+    {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
@@ -58,7 +64,7 @@ public static class OutputFormatter
         if (format == OutputFormat.Json)
         {
             var output = new { command, message };
-            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptionsIgnoreNull));
         }
         else
         {
@@ -93,7 +99,7 @@ public static class OutputFormatter
                 total = entries.Count,
                 totalBeforeLimit = totalBeforeLimit.Value
             };
-            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptionsIgnoreNull));
         }
         else
         {
@@ -104,7 +110,7 @@ public static class OutputFormatter
                 results = resultArray,
                 total = entries.Count
             };
-            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+            Console.WriteLine(JsonSerializer.Serialize(output, JsonOptionsIgnoreNull));
         }
     }
 

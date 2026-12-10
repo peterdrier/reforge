@@ -129,11 +129,7 @@ public static class SnapshotCommand
                     }
                     else if (format == OutputFormat.Json)
                     {
-                        Console.WriteLine(JsonSerializer.Serialize(rows, new JsonSerializerOptions
-                        {
-                            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-                            WriteIndented = true
-                        }));
+                        Console.WriteLine(JsonSerializer.Serialize(rows, OutputFormatter.JsonOptions));
                     }
                     else
                     {
@@ -191,11 +187,7 @@ public static class SnapshotCommand
 
     private static void WriteJson(SnapshotRecord r)
     {
-        var json = JsonSerializer.Serialize(r, new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = true
-        });
+        var json = JsonSerializer.Serialize(r, OutputFormatter.JsonOptions);
         Console.WriteLine(json);
     }
 

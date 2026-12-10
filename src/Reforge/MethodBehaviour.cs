@@ -72,180 +72,220 @@ public static class MethodBehaviourAnalyzer
     public static async Task<MethodBehaviourMap> AnalyzeAsync(
         Solution solution, IReadOnlyList<ClassifiedType> classified, CancellationToken ct)
     {
-        // Pass 1 — inventory. Every corpus type and every ordinary method on it, with the method's
-        // own verdict (shape, own-state mutation and in-body commits) as the seed for propagation.
-        var typeSection = new Dictionary<string, string>(StringComparer.Ordinal);
-        var methodSection = new Dictionary<string, string>(StringComparer.Ordinal);
-        var ownWrite = new Dictionary<string, bool>(StringComparer.Ordinal);
-        var commits = new HashSet<string>(StringComparer.Ordinal);
-        var interfaceMethods = new List<(string Key, IMethodSymbol Method, INamedTypeSymbol Interface)>();
-        var typeNames = new HashSet<string>(StringComparer.Ordinal);
-        var methodNames = new HashSet<string>(StringComparer.Ordinal);
-        var sectionByAssembly = new Dictionary<string, string>(StringComparer.Ordinal);
-        var models = new Dictionary<SyntaxTree, SemanticModel?>();
-        async Task<SemanticModel?> ModelOfAsync(SyntaxTree tree)
-        {
-            if (!models.TryGetValue(tree, out var model))
-                models[tree] = model = solution.GetDocument(tree) is { } doc ? await doc.GetSemanticModelAsync(ct) : null;
-            return model;
-        }
-
+        var analysis = new Analysis(solution, ct);
         foreach (var c in classified)
         {
             ct.ThrowIfCancellationRequested();
-            var assembly = c.Type.ContainingAssembly?.Name ?? "";
-            sectionByAssembly[assembly] = c.Group;
-            typeSection[MethodBehaviourMap.Key(c.Type)] = c.Group;
-            typeNames.Add(c.Type.Name);
+            await analysis.InventoryAsync(c);
+        }
+        await analysis.WalkAsync();
+        return analysis.ToMap(classified);
+    }
+
+    /// <summary>What the three passes of <see cref="AnalyzeAsync"/> build up, and each pass over it.</summary>
+    private sealed class Analysis(Solution solution, CancellationToken ct)
+    {
+        private readonly Dictionary<string, string> _typeSection = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _methodSection = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, bool> _ownWrite = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _commits = new(StringComparer.Ordinal);
+        private readonly List<(string Key, IMethodSymbol Method, INamedTypeSymbol Interface)> _interfaceMethods = new();
+        private readonly HashSet<string> _typeNames = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _methodNames = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _sectionByAssembly = new(StringComparer.Ordinal);
+        private readonly Dictionary<SyntaxTree, SemanticModel?> _models = new();
+
+        private readonly HashSet<string> _usedTypes = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _usedMethods = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string From, string To), int> _edges = new();
+        private readonly Dictionary<string, HashSet<string>> _calls = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Pass 1 — inventory. A corpus type and every ordinary method on it, with the method's own
+        /// verdict (shape, own-state mutation and in-body commits) as the seed for propagation.
+        /// </summary>
+        public async Task InventoryAsync(ClassifiedType c)
+        {
+            _sectionByAssembly[c.Type.ContainingAssembly?.Name ?? ""] = c.Group;
+            _typeSection[MethodBehaviourMap.Key(c.Type)] = c.Group;
+            _typeNames.Add(c.Type.Name);
 
             foreach (var m in OrdinaryMethods(c.Type))
             {
                 var key = MethodBehaviourMap.Key(m);
-                methodSection[key] = c.Group;
-                methodNames.Add(m.Name);
+                _methodSection[key] = c.Group;
+                _methodNames.Add(m.Name);
 
                 if (c.Type.TypeKind == TypeKind.Interface || m.IsAbstract)
                 {
-                    interfaceMethods.Add((key, m, c.Type));
-                    ownWrite[key] = ImplementationComplexity.IsMutation(m, null);
+                    _interfaceMethods.Add((key, m, c.Type));
+                    _ownWrite[key] = ImplementationComplexity.IsMutation(m, null);
                     continue;
                 }
 
-                var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct);
-                var body = (SyntaxNode?)syntax?.Body ?? syntax?.ExpressionBody?.Expression;
-                if (ImplementationComplexity.CommitsPersistentWrite(body)) commits.Add(key);
-                var model = body is null ? null : await ModelOfAsync(body.SyntaxTree);
-                ownWrite[key] = model is not null && MutatesOwnState(body!, c.Type, model)
-                    || ImplementationComplexity.IsMutation(m, syntax) && !(model is not null && IsPureGuard(syntax!, model));
+                _ownWrite[key] = await OwnWriteAsync(m, c.Type, key);
             }
         }
 
-        // Pass 2 — one walk: external use of corpus symbols, cross-section edges, and the calls
-        // between corpus methods that the commit verdict propagates along.
-        var usedTypes = new HashSet<string>(StringComparer.Ordinal);
-        var usedMethods = new HashSet<string>(StringComparer.Ordinal);
-        var edges = new Dictionary<(string From, string To), int>();
-        var calls = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-
-        await foreach (var doc in SolutionWalker.ProductionDocumentsAsync(solution, ct))
+        /// <summary>
+        /// A method's verdict on its own body: it mutates its type's state, or it is command-shaped
+        /// and not a pure guard. A commit in the body is recorded for propagation.
+        /// </summary>
+        private async Task<bool> OwnWriteAsync(IMethodSymbol m, INamedTypeSymbol owner, string key)
         {
-            var fromAssembly = doc.Project.AssemblyName;
-            // A consumer with no classified type of its own (a host that is only top-level
-            // statements, say) still names other assemblies' symbols, and those uses count. It
-            // has no section, so it contributes no edge.
-            sectionByAssembly.TryGetValue(fromAssembly, out var fromSection);
+            var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct);
+            var body = (SyntaxNode?)syntax?.Body ?? syntax?.ExpressionBody?.Expression;
+            if (ImplementationComplexity.CommitsPersistentWrite(body)) _commits.Add(key);
+            var model = body is null ? null : await ModelOfAsync(body.SyntaxTree);
+            return model is not null && MutatesOwnState(body!, owner, model)
+                || ImplementationComplexity.IsMutation(m, syntax) && !(model is not null && IsPureGuard(syntax!, model));
+        }
 
-            foreach (var name in doc.Root.DescendantNodes().OfType<SimpleNameSyntax>())
+        private async Task<SemanticModel?> ModelOfAsync(SyntaxTree tree)
+        {
+            if (!_models.TryGetValue(tree, out var model))
+                _models[tree] = model = solution.GetDocument(tree) is { } doc ? await doc.GetSemanticModelAsync(ct) : null;
+            return model;
+        }
+
+        /// <summary>
+        /// Pass 2 — one walk: external use of corpus symbols, cross-section edges, and the calls
+        /// between corpus methods that the commit verdict propagates along.
+        /// </summary>
+        public async Task WalkAsync()
+        {
+            await foreach (var doc in SolutionWalker.ProductionDocumentsAsync(solution, ct))
             {
-                var text = name.Identifier.ValueText;
-                bool maybeType = typeNames.Contains(text);
-                bool maybeMethod = methodNames.Contains(text);
-                if (!maybeType && !maybeMethod) continue;
-
-                var info = doc.Model.GetSymbolInfo(name, ct);
-                var symbol = info.Symbol ?? (info.CandidateSymbols.Length > 0 ? info.CandidateSymbols[0] : null);
-                if (symbol is null) continue;
-                var declaringAssembly = symbol.ContainingAssembly?.Name;
-                if (declaringAssembly is null) continue;
-
-                string? toSection = null;
-                string? calleeKey = null;
-                switch (symbol)
-                {
-                    case INamedTypeSymbol t:
-                    {
-                        var key = MethodBehaviourMap.Key(t);
-                        if (typeSection.TryGetValue(key, out var s)) { toSection = s; if (declaringAssembly != fromAssembly) usedTypes.Add(key); }
-                        break;
-                    }
-                    case IMethodSymbol m:
-                    {
-                        var key = MethodBehaviourMap.Key(m);
-                        if (methodSection.TryGetValue(key, out var s)) { toSection = s; calleeKey = key; if (declaringAssembly != fromAssembly) usedMethods.Add(key); }
-                        if ((m.ReducedFrom ?? m).OriginalDefinition.ContainingType is { } owner)
-                        {
-                            var ownerKey = MethodBehaviourMap.Key(owner);
-                            if (typeSection.TryGetValue(ownerKey, out var os)) { toSection ??= os; if (declaringAssembly != fromAssembly) usedTypes.Add(ownerKey); }
-                        }
-                        break;
-                    }
-                    case IPropertySymbol or IFieldSymbol or IEventSymbol:
-                    {
-                        if (symbol.ContainingType is { } owner)
-                        {
-                            var ownerKey = MethodBehaviourMap.Key(owner);
-                            if (typeSection.TryGetValue(ownerKey, out var os)) { toSection = os; if (declaringAssembly != fromAssembly) usedTypes.Add(ownerKey); }
-                        }
-                        break;
-                    }
-                }
-
-                if (toSection is null) continue;
-
-                if (declaringAssembly != fromAssembly && fromSection is not null
-                    && !string.Equals(toSection, fromSection, StringComparison.OrdinalIgnoreCase))
-                {
-                    var edge = (fromSection, toSection);
-                    edges[edge] = edges.TryGetValue(edge, out var n) ? n + 1 : 1;
-                }
-
-                // A call from inside a corpus method body: an edge the commit verdict travels along.
-                if (calleeKey is not null && name.Parent is not null)
-                {
-                    var caller = EnclosingMethod(name, doc.Model, ct);
-                    if (caller is not null)
-                    {
-                        var callerKey = MethodBehaviourMap.Key(caller);
-                        if (ownWrite.ContainsKey(callerKey) && callerKey != calleeKey)
-                        {
-                            if (!calls.TryGetValue(callerKey, out var set)) calls[callerKey] = set = new HashSet<string>(StringComparer.Ordinal);
-                            set.Add(calleeKey);
-                        }
-                    }
-                }
+                // A consumer with no classified type of its own (a host that is only top-level
+                // statements, say) still names other assemblies' symbols, and those uses count. It
+                // has no section, so it contributes no edge.
+                _sectionByAssembly.TryGetValue(doc.Project.AssemblyName, out var fromSection);
+                foreach (var name in doc.Root.DescendantNodes().OfType<SimpleNameSyntax>())
+                    RecordName(name, doc, fromSection);
             }
         }
 
-        // Pass 3 — propagate commits along calls to a fixpoint. An interface or abstract method
-        // reaches a commit when any implementation does, decided inside the loop, so a commit
-        // travels through an interface call as it does through a direct one.
-        var classes = classified.Where(c => c.Type.TypeKind is TypeKind.Class or TypeKind.Struct).ToList();
-        var implementations = interfaceMethods.ToDictionary(
-            i => i.Key, i => Implementations(i.Method, i.Interface, classes).ToList(), StringComparer.Ordinal);
-        var reachesCommit = new HashSet<string>(commits, StringComparer.Ordinal);
-        bool changed = true;
-        while (changed)
+        private void RecordName(SimpleNameSyntax name, SolutionDocument doc, string? fromSection)
         {
-            changed = false;
-            foreach (var (caller, callees) in calls)
+            var text = name.Identifier.ValueText;
+            if (!_typeNames.Contains(text) && !_methodNames.Contains(text)) return;
+
+            var info = doc.Model.GetSymbolInfo(name, ct);
+            var symbol = info.Symbol ?? info.CandidateSymbols.FirstOrDefault();
+            if (symbol?.ContainingAssembly?.Name is not { } declaringAssembly) return;
+
+            bool external = declaringAssembly != doc.Project.AssemblyName;
+            var (toSection, calleeKey) = Use(symbol, external);
+            if (toSection is null) return;
+
+            if (external && fromSection is not null
+                && !string.Equals(toSection, fromSection, StringComparison.OrdinalIgnoreCase))
             {
-                if (reachesCommit.Contains(caller)) continue;
-                if (callees.Any(reachesCommit.Contains)) { reachesCommit.Add(caller); changed = true; }
+                var edge = (fromSection, toSection);
+                _edges[edge] = _edges.TryGetValue(edge, out var n) ? n + 1 : 1;
             }
+
+            if (calleeKey is not null) RecordCall(name, doc.Model, calleeKey);
+        }
+
+        /// <summary>
+        /// The corpus section a symbol belongs to, and its key when it is a corpus method; null when
+        /// it is outside the corpus. A member belongs to its owner's section. What it names is marked
+        /// used when the reference comes from another assembly.
+        /// </summary>
+        private (string? Section, string? Callee) Use(ISymbol symbol, bool external) => symbol switch
+        {
+            INamedTypeSymbol t => (UseType(t, external), null),
+            IMethodSymbol m => UseMethod(m, external),
+            IPropertySymbol or IFieldSymbol or IEventSymbol when symbol.ContainingType is { } owner => (UseType(owner, external), null),
+            _ => (null, null)
+        };
+
+        private string? UseType(INamedTypeSymbol type, bool external)
+        {
+            var key = MethodBehaviourMap.Key(type);
+            if (!_typeSection.TryGetValue(key, out var section)) return null;
+            if (external) _usedTypes.Add(key);
+            return section;
+        }
+
+        private (string? Section, string? Callee) UseMethod(IMethodSymbol method, bool external)
+        {
+            var key = MethodBehaviourMap.Key(method);
+            string? callee = null;
+            if (_methodSection.TryGetValue(key, out var section))
+            {
+                callee = key;
+                if (external) _usedMethods.Add(key);
+            }
+            var ownerSection = (method.ReducedFrom ?? method).OriginalDefinition.ContainingType is { } owner
+                ? UseType(owner, external) : null;
+            return (section ?? ownerSection, callee);
+        }
+
+        /// <summary>A call from inside a corpus method body: an edge the commit verdict travels along.</summary>
+        private void RecordCall(SimpleNameSyntax name, SemanticModel model, string calleeKey)
+        {
+            if (EnclosingMethod(name, model, ct) is not { } caller) return;
+            var callerKey = MethodBehaviourMap.Key(caller);
+            if (!_ownWrite.ContainsKey(callerKey) || callerKey == calleeKey) return;
+            if (!_calls.TryGetValue(callerKey, out var set)) _calls[callerKey] = set = new HashSet<string>(StringComparer.Ordinal);
+            set.Add(calleeKey);
+        }
+
+        /// <summary>
+        /// Pass 3 — the verdicts: a method is a write on its own body or when it reaches a commit. An
+        /// interface or abstract method is a write when any implementation in the corpus is; with
+        /// none, it keeps the shape verdict seeded in pass 1.
+        /// </summary>
+        public MethodBehaviourMap ToMap(IReadOnlyList<ClassifiedType> classified)
+        {
+            var classes = classified.Where(c => c.Type.TypeKind is TypeKind.Class or TypeKind.Struct).ToList();
+            var implementations = _interfaceMethods.ToDictionary(
+                i => i.Key, i => Implementations(i.Method, i.Interface, classes).ToList(), StringComparer.Ordinal);
+            var reachesCommit = ReachesCommit(implementations);
+
+            var writes = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var (key, own) in _ownWrite)
+                writes[key] = own || reachesCommit.Contains(key);
             foreach (var (key, impls) in implementations)
-            {
-                if (reachesCommit.Contains(key)) continue;
-                if (impls.Any(reachesCommit.Contains)) { reachesCommit.Add(key); changed = true; }
-            }
+                if (impls.Count > 0) writes[key] = impls.Any(i => writes.GetValueOrDefault(i));
+
+            var edges = _edges
+                .Select(kv => new SectionEdge(kv.Key.From, kv.Key.To, kv.Value))
+                .OrderBy(e => e.From, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(e => e.To, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            return new MethodBehaviourMap(writes, _usedMethods, _usedTypes, edges);
         }
 
-        var writes = new Dictionary<string, bool>(StringComparer.Ordinal);
-        foreach (var (key, own) in ownWrite)
-            writes[key] = own || reachesCommit.Contains(key);
-
-        foreach (var (key, impls) in implementations)
+        /// <summary>
+        /// Commits propagated along calls to a fixpoint. An interface or abstract method reaches a
+        /// commit when any implementation does, decided inside the loop, so a commit travels through
+        /// an interface call as it does through a direct one.
+        /// </summary>
+        private HashSet<string> ReachesCommit(Dictionary<string, List<string>> implementations)
         {
-            // With no implementation in the corpus, keep the shape verdict seeded in pass 1.
-            if (impls.Count > 0) writes[key] = impls.Any(i => writes.GetValueOrDefault(i));
+            var reaches = new HashSet<string>(_commits, StringComparer.Ordinal);
+            bool changed = true;
+            while (changed)
+                changed = Spread(_calls, reaches) | Spread(implementations, reaches); // | so both spread every round
+            return reaches;
         }
 
-        var edgeList = edges
-            .Select(kv => new SectionEdge(kv.Key.From, kv.Key.To, kv.Value))
-            .OrderBy(e => e.From, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(e => e.To, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        return new MethodBehaviourMap(writes, usedMethods, usedTypes, edgeList);
+        /// <summary>Adds each key one of whose targets reaches a commit; true when it added any.</summary>
+        private static bool Spread<T>(Dictionary<string, T> targetsByKey, HashSet<string> reaches) where T : IEnumerable<string>
+        {
+            bool changed = false;
+            foreach (var (key, targets) in targetsByKey)
+            {
+                if (reaches.Contains(key) || !targets.Any(reaches.Contains)) continue;
+                reaches.Add(key);
+                changed = true;
+            }
+            return changed;
+        }
     }
 
     /// <summary>Ordinary, non-private, non-synthesized methods: the population both the census and the rules count.</summary>
