@@ -20,10 +20,10 @@ public sealed record CommandOptions(
 /// <param name="Name">The command name as typed on the CLI.</param>
 /// <param name="RelayEligible">
 /// Whether <c>Program</c> may forward this command to a running server, and equivalently whether
-/// the server registers it. Ineligible commands are the five that cannot meaningfully run inside
+/// the server registers it. Ineligible commands are the six that cannot meaningfully run inside
 /// the server process: <c>serve</c> would nest a server, <c>stop</c> would kill the one being
-/// used, <c>install</c> and <c>request</c> write outside the repo, and <c>skill</c> just prints a
-/// static document. Registering an ineligible command on the server is not merely useless — the
+/// used, <c>install</c> and <c>request</c> write outside the repo, <c>skill</c> just prints a
+/// static document, and <c>history</c> builds other commits rather than the loaded workspace. Registering an ineligible command on the server is not merely useless — the
 /// client never relays it, so the registration is unreachable.
 /// </param>
 public sealed record CommandSpec(string Name, bool RelayEligible);
@@ -90,6 +90,9 @@ public static class CommandRegistry
         new("surface-score", RelayEligible: true),
         new("section-shape", RelayEligible: true),
         new("misplaced", RelayEligible: true),
+
+        // History — builds other commits in worktrees and runs child processes; never relayed
+        new("history", RelayEligible: false),
 
         // Help & setup — never relayed (see CommandSpec.RelayEligible)
         new("skill", RelayEligible: false),
@@ -180,7 +183,7 @@ public static class CommandRegistry
 
     /// <summary>
     /// Builds the commands a host should register. <paramref name="relayEligibleOnly"/> is set by
-    /// the server, which must not offer the five commands the client never relays to it.
+    /// the server, which must not offer the commands the client never relays to it.
     /// </summary>
     public static IEnumerable<Command> CreateAll(CommandOptions options, bool relayEligibleOnly = false)
     {
@@ -227,6 +230,8 @@ public static class CommandRegistry
         "surface-score" => SurfaceScoreCommand.Create(o.Solution, o.Format, o.Limit),
         "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format, o.Limit),
         "misplaced" => MisplacedCommand.Create(o.Solution, o.Format, o.Limit),
+
+        "history" => HistoryCommand.Create(o.Solution, o.Format, o.Limit),
 
         "skill" => SkillCommand.Create(),
         "install" => InstallCommand.Create(),

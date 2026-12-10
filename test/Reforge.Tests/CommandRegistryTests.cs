@@ -51,7 +51,7 @@ public class CommandRegistryTests
 
     /// <summary>
     /// The cold host offers everything; the server offers only what the client will relay to it.
-    /// The difference is exactly the five plumbing commands, and it is a registry property rather
+    /// The difference is exactly the plumbing commands and history, and it is a registry property rather
     /// than a list either host maintains.
     /// </summary>
     [Fact]
@@ -64,7 +64,7 @@ public class CommandRegistryTests
         Assert.Equal(CommandRegistry.Specs.Count(s => s.RelayEligible), hot.Count);
 
         var onlyCold = cold.Except(hot, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
-        Assert.Equal(new[] { "install", "request", "serve", "skill", "stop" }, onlyCold);
+        Assert.Equal(new[] { "history", "install", "request", "serve", "skill", "stop" }, onlyCold);
     }
 
     /// <summary>
