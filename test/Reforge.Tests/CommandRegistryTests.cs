@@ -51,8 +51,8 @@ public class CommandRegistryTests
 
     /// <summary>
     /// The cold host offers everything; the server offers only what the client will relay to it.
-    /// The difference is exactly the five plumbing commands, and it is a registry property rather
-    /// than a list either host maintains.
+    /// The difference is exactly the five plumbing commands and the four transforms, and it is a
+    /// registry property rather than a list either host maintains.
     /// </summary>
     [Fact]
     public void ColdHost_RegistersEveryCommand_ServerHost_RegistersOnlyRelayEligible()
@@ -64,7 +64,7 @@ public class CommandRegistryTests
         Assert.Equal(CommandRegistry.Specs.Count(s => s.RelayEligible), hot.Count);
 
         var onlyCold = cold.Except(hot, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
-        Assert.Equal(new[] { "install", "request", "serve", "skill", "stop" }, onlyCold);
+        Assert.Equal(new[] { "install", "narrow-visibility", "prune-project-ref", "remove-parameter", "rename", "request", "serve", "skill", "stop" }, onlyCold);
     }
 
     /// <summary>
@@ -110,6 +110,18 @@ public class CommandRegistryTests
     [InlineData("skill")]      // prints a static document
     public void PlumbingCommands_AreNotRelayed(string name) =>
         Assert.False(CommandRegistry.IsRelayEligible(name));
+
+    /// <summary>A transform writes source files, which would leave a server's cached solution stale.</summary>
+    [Theory]
+    [InlineData("rename")]
+    [InlineData("narrow-visibility")]
+    [InlineData("prune-project-ref")]
+    [InlineData("remove-parameter")]
+    public void Transforms_AreNotRelayed_AndOfferApply(string name)
+    {
+        Assert.False(CommandRegistry.IsRelayEligible(name));
+        Assert.Contains("--apply", CommandRegistry.Create(name, Options()).Options.Select(o => o.Name));
+    }
 
     /// <summary>
     /// An unknown first argument must reach the cold path so System.CommandLine can report it.
