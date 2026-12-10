@@ -47,7 +47,7 @@ public static class SolutionWalker
             // GetCompilationAsync or model await saw the cancelled token and threw; that behaviour
             // is preserved deliberately.
             ct.ThrowIfCancellationRequested();
-            if (IsTestProject(project)) continue;
+            if (SolutionClassifier.IsTestProject(project)) continue;
 
             // Realizing the compilation is what makes the per-document semantic models cheap; it is
             // also the guard every call site used to write, so it stays.
@@ -66,11 +66,4 @@ public static class SolutionWalker
             }
         }
     }
-
-    /// <summary>
-    /// A project excluded from production analysis. Name-based, matching every call site this
-    /// replaced — <c>SolutionClassifier</c> and the metrics passes use the same test.
-    /// </summary>
-    public static bool IsTestProject(Project project) =>
-        project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase);
 }

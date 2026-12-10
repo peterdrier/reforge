@@ -88,7 +88,7 @@ public sealed class FileDependencyGraph
         {
             if (ct.IsCancellationRequested) break;
 
-            bool isTest = IsTestProject(project);
+            bool isTest = SolutionClassifier.IsTestProject(project);
 
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
@@ -191,13 +191,6 @@ public sealed class FileDependencyGraph
         foreach (var l in loc) totalProdLoc += l;
 
         return new FileDependencyGraph(files, assemblies, adj, revAdj, loc, totalProdLoc, totalTestLoc, testFileCount, classCount, interfaceCount);
-    }
-
-    private static bool IsTestProject(Project project)
-    {
-        if (project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase)) return true;
-        if (project.Name.Contains("Spec", StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
     }
 
     private static bool IsExcludedPath(string path)
