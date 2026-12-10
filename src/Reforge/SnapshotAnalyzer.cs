@@ -110,7 +110,7 @@ public static class SnapshotAnalyzer
         foreach (var project in solution.Projects)
         {
             if (ct.IsCancellationRequested) break;
-            if (IsTestProject(project)) continue;
+            if (SolutionClassifier.IsTestProject(project)) continue;
 
             var compilation = await project.GetCompilationAsync(ct);
             if (compilation is null) continue;
@@ -219,10 +219,6 @@ public static class SnapshotAnalyzer
         }
         return "?";
     }
-
-    private static bool IsTestProject(Project project) =>
-        project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase) ||
-        project.Name.Contains("Spec", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsExcludedPath(string path)
     {

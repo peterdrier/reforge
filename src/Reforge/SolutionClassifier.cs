@@ -1,4 +1,7 @@
 using System.Collections.Immutable;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
@@ -23,8 +26,82 @@ public static class SolutionClassifier
     /// Named here rather than inlined because the test-mass pass measures exactly the complement of
     /// this set, and the two predicates drifting apart would double-count or lose a project.
     /// </summary>
-    public static bool IsTestProject(Project project) =>
-        project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase);
+    /// <remarks>
+    /// <para>The project file is read first, then the name:</para>
+    /// <list type="number">
+    /// <item>An unconditional literal <c>&lt;IsTestProject&gt;true</c> is decisive.</item>
+    /// <item>So is a test framework or test SDK package (<see cref="TestFrameworkPackages"/>, or
+    /// <c>MSTest.Sdk</c>). A fixture-only support library is included: compiled against a test
+    /// framework, it is test code.</item>
+    /// <item>An unconditional literal <c>&lt;IsTestProject&gt;false</c> otherwise rules the project out.
+    /// It does not outrank a framework package: it is how support libraries and opt-in suites keep
+    /// <c>dotnet test</c> from running them, and they are still test code.</item>
+    /// <item>Failing all of those, a test word in the name: <c>Test</c>, <c>Tests</c>, <c>Spec</c> or
+    /// <c>Specs</c> as a whole PascalCase word or a whole dotted segment. <c>Contest</c>,
+    /// <c>Latest</c>, <c>Attestation</c> and <c>Specification</c> are not test words, and nor is
+    /// <c>Testing</c>: a shipped <c>Foo.Testing</c> package is product code.</item>
+    /// </list>
+    /// <para>The project file rather than the metadata references, because an ad-hoc workspace's
+    /// references are whatever its builder handed it (in a test host, the host's own xunit and
+    /// testhost) and so say nothing about the project. Packages a Directory.Build.props injects are
+    /// not seen; such projects are reached by name.</para>
+    /// </remarks>
+    public static bool IsTestProject(Project project)
+    {
+        var (declared, frameworkPackage) = ProjectFileEvidence(project.FilePath);
+        if (declared == true || frameworkPackage) return true;
+        return declared is null && TestWord.IsMatch(project.Name);
+    }
+
+    /// <summary>
+    /// Packages only test code references: the VSTest host and the xUnit v2/v3, NUnit, MSTest and TUnit
+    /// frameworks. Assertion and abstraction packages (<c>xunit.assert</c>, <c>xunit.abstractions</c>)
+    /// are left out: production assertion libraries ship against them.
+    /// </summary>
+    private static readonly HashSet<string> TestFrameworkPackages = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Microsoft.NET.Test.Sdk",
+        "xunit", "xunit.core", "xunit.extensibility.core",
+        "xunit.v3", "xunit.v3.core", "xunit.v3.extensibility.core", "xunit.v3.mtp-v1", "xunit.v3.mtp-v2", "xunit.v3.mtp-off",
+        "NUnit", "MSTest", "MSTest.TestFramework", "TUnit", "TUnit.Core", "TUnit.Engine",
+    };
+
+    /// <summary>A test word in a project name, as <see cref="IsTestProject"/> defines one.</summary>
+    private static readonly Regex TestWord = new(
+        @"(?:Test|Spec)s?(?![a-z])|(?i:(?:^|[._-])(?:test|spec)s?(?:$|[._(-]))", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// What the project file says: its own <c>&lt;IsTestProject&gt;</c> when set unconditionally to a
+    /// literal, the last setting winning as in MSBuild (conditioned or property-valued ones are left
+    /// to the name rather than half-evaluated), and whether it unconditionally uses a test framework
+    /// package or SDK. Nothing for a project with no file on disk.
+    /// </summary>
+    private static (bool? Declared, bool FrameworkPackage) ProjectFileEvidence(string? projectFile)
+    {
+        if (projectFile is null || !File.Exists(projectFile)) return (null, false);
+        List<XElement> elements;
+        try { elements = XDocument.Load(projectFile).Root!.DescendantsAndSelf().ToList(); }
+        catch (XmlException) { return (null, false); }
+
+        var declared = elements
+            .Where(e => e.Name.LocalName == "IsTestProject" && IsUnconditional(e))
+            .Select(e => bool.TryParse(e.Value.Trim(), out var value) ? value : (bool?)null)
+            .LastOrDefault(v => v is not null);
+        return (declared, elements.Any(e => IsUnconditional(e) && UsesTestFramework(e)));
+    }
+
+    private static bool IsUnconditional(XElement element) =>
+        element.AncestorsAndSelf().All(a => a.Attribute("Condition") is null
+                                            && a.Name.LocalName is not ("Choose" or "When" or "Otherwise" or "Target"));
+
+    private static bool UsesTestFramework(XElement element) => element.Name.LocalName switch
+    {
+        "PackageReference" => TestFrameworkPackages.Contains((string?)element.Attribute("Include") ?? ""),
+        "Sdk" => IsMSTestSdk((string?)element.Attribute("Name")),
+        _ => IsMSTestSdk((string?)element.Attribute("Sdk")),
+    };
+
+    private static bool IsMSTestSdk(string? sdk) => sdk?.Contains("MSTest.Sdk", StringComparison.OrdinalIgnoreCase) == true;
 
     public static async Task<IReadOnlyList<ClassifiedType>> ClassifyAsync(
         Solution solution, SurfaceScoreConfig config, string solutionDirectory, CancellationToken ct)

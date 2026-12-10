@@ -1,5 +1,6 @@
 using System.CommandLine;
 using System.Text;
+using System.Text.RegularExpressions;
 using Reforge.Commands;
 
 namespace Reforge.Tests;
@@ -64,7 +65,7 @@ public class CommandRegistryTests
         Assert.Equal(CommandRegistry.Specs.Count(s => s.RelayEligible), hot.Count);
 
         var onlyCold = cold.Except(hot, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal);
-        Assert.Equal(new[] { "history", "install", "request", "serve", "skill", "stop" }, onlyCold);
+        Assert.Equal(new[] { "history", "install", "mcp", "request", "serve", "skill", "stop" }, onlyCold);
     }
 
     /// <summary>
@@ -81,6 +82,34 @@ public class CommandRegistryTests
     {
         Assert.True(CommandRegistry.IsRelayEligible(name));
         Assert.Contains(name, CommandRegistry.CreateAll(Options(), relayEligibleOnly: true).Select(c => c.Name));
+    }
+
+    /// <summary>
+    /// Ratchet for S010. The skill doc is how an agent learns the tool; its hand-kept command list
+    /// had fallen three commands behind the registry. It is generated now, and this pins that every
+    /// registered command is listed — with its usage line, under its category heading.
+    /// </summary>
+    [Fact]
+    public void SkillDoc_ListsEveryRegisteredCommand_UnderItsCategory()
+    {
+        var text = SkillCommand.Render();
+
+        foreach (var spec in CommandRegistry.Specs)
+        {
+            Assert.Matches($@"- `reforge {Regex.Escape(spec.Name)}[ `]", text);
+            Assert.Contains($"### {spec.Category}", text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void SkillDoc_UsageLines_ComeFromTheCommandDefinitions()
+    {
+        var text = SkillCommand.Render();
+
+        Assert.Contains("- `reforge references <symbol>` ", text, StringComparison.Ordinal);
+        Assert.Contains("- `reforge ownership-violations --owner <value> --tables <value>` ", text, StringComparison.Ordinal);
+        Assert.Contains("[--depth <n>]", text, StringComparison.Ordinal);
+        Assert.Contains("[--list-groups]", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -104,6 +133,7 @@ public class CommandRegistryTests
 
     [Theory]
     [InlineData("serve")]      // would nest a server
+    [InlineData("mcp")]        // would nest a server
     [InlineData("stop")]       // would kill the server being used
     [InlineData("install")]    // writes globally
     [InlineData("request")]    // writes outside the repo
