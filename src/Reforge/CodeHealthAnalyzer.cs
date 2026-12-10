@@ -37,7 +37,7 @@ public static class CodeHealthAnalyzer
             if (ct.IsCancellationRequested) break;
 
             // Skip test projects
-            if (project.Name.Contains("Test", StringComparison.OrdinalIgnoreCase))
+            if (SolutionClassifier.IsTestProject(project))
                 continue;
 
             var compilation = await project.GetCompilationAsync(ct);

@@ -171,7 +171,7 @@ public static class ServeCommand
     /// for folders — moving or deleting a folder raises one event for the folder and none for the
     /// files in it, so without the second a folder move would leave the solution stale.
     /// </summary>
-    private static FileSystemWatcher[] StartWatchers(
+    internal static FileSystemWatcher[] StartWatchers(
         string root, string solutionFilePath, ChannelWriter<string> changes, TextWriter log)
     {
         void Enqueue(string path)
@@ -231,7 +231,7 @@ public static class ServeCommand
     /// when <paramref name="ct"/> is cancelled or the channel completes, and never faults: a failed
     /// reload is logged and the previous solution stays live.
     /// </summary>
-    private static async Task RunReloadLoopAsync(
+    internal static async Task RunReloadLoopAsync(
         ChannelReader<string> changes, string solutionFilePath, TextWriter log, CancellationToken ct)
     {
         var batch = new HashSet<string>(StringComparer.Ordinal);
