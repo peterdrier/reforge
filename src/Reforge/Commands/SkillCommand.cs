@@ -146,6 +146,11 @@ public static class SkillCommand
           // owning section contributes `duplicateDbSetOwner` points to the offending class's
           // section. (Set the weight to 0 to disable the rule.)
 
+          // Library mode — true scores a package rather than an application:
+          // exportedUnusedExternally is not charged, since a library's consumers are outside the
+          // solution. `--library` does the same for one run. A baseline from the other mode is refused.
+          "libraryMode": false,
+
           // Weights — every value here overrides the built-in default. Setting a weight to 0
           // disables that rule. A key that is not a rule name is reported as
           // `unknown-config-weight` rather than scored as zero — that is what a misspelling, or a
