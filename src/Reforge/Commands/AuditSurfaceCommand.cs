@@ -218,11 +218,11 @@ public static class AuditSurfaceCommand
             if (invoke.Expression is MemberAccessExpressionSyntax ma)
             {
                 var name = ma.Name.Identifier.Text;
-                if (!IsWriteApiName(name))
+                if (!WriteVocabulary.IsAuditSurfaceWriteName(name))
                     continue;
 
                 // SaveChanges* and ExecuteUpdate*/ExecuteDelete* are EF-specific — always count.
-                if (IsAlwaysWriteApi(name))
+                if (WriteVocabulary.IsAuditSurfaceAlwaysWriteName(name))
                     return ("write", name);
 
                 // Add/Update/Remove only count as a DbSet write if the receiver is a DbSet/DbContext
@@ -299,19 +299,6 @@ public static class AuditSurfaceCommand
 
         return ("complex", null);
     }
-
-    private static bool IsWriteApiName(string name) =>
-        name is "SaveChangesAsync" or "SaveChanges"
-                or "Add" or "AddAsync" or "AddRange" or "AddRangeAsync"
-                or "Update" or "UpdateRange"
-                or "Remove" or "RemoveRange"
-                or "ExecuteDelete" or "ExecuteDeleteAsync"
-                or "ExecuteUpdate" or "ExecuteUpdateAsync";
-
-    private static bool IsAlwaysWriteApi(string name) =>
-        name is "SaveChangesAsync" or "SaveChanges"
-                or "ExecuteDelete" or "ExecuteDeleteAsync"
-                or "ExecuteUpdate" or "ExecuteUpdateAsync";
 
     /// <summary>
     /// Returns true when an Add/Update/Remove call is likely targeting a DbSet/DbContext.
