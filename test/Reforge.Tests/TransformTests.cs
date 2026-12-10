@@ -922,6 +922,19 @@ public class TransformTests
         Assert.Single(report.Edits);
     }
 
+    [Fact]
+    public async Task RemoveParameter_MethodNamedInRazorView_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("Web",
+            [("Card.cs", "namespace Web;\npublic class Card { public string Render(int unused) => \"ok\"; }\n")]));
+        File.WriteAllText(Path.Combine(box.Dir, "Web", "Index.cshtml"), "@model Web.Card\n@Model.Render(1)\n");
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Card.Render", "unused", Ct));
+
+        Assert.Contains("Razor view", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

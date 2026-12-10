@@ -290,14 +290,14 @@ internal sealed class McpServer
             DefaultValueFactory = _ => OutputFormat.Json,
             Recursive = true
         };
-        var limit = new Option<int?>("--limit") { Description = "Maximum number of results to return", Recursive = true };
+        var limit = new Option<int?>("--limit") { Description = "Maximum number of results to return" };
 
-        var root = new RootCommand("reforge") { solution, format, limit };
+        var root = new RootCommand("reforge") { solution, format };
         tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
         foreach (var command in CommandRegistry.CreateAll(new CommandOptions(solution, format, limit), relayEligibleOnly: true))
         {
             root.Add(command);
-            var tool = BuildTool(command, [format, limit]);
+            var tool = BuildTool(command, [format]);
             tools.Add(tool.Name, tool);
         }
         return root;

@@ -9,7 +9,7 @@ using Reforge;
 // exit, rather than the server answering with help text and exit 0. CommandRegistry.Specs holds
 // only strings and bools precisely so this check loads neither System.CommandLine nor Roslyn.
 //
-// The whole argument list is inspected, not args[0]: the root's --solution/--format/--limit are
+// The whole argument list is inspected, not args[0]: the root's --solution/--format are
 // recursive, so `reforge --format json cycles` is valid and its first argument is an option.
 if (args.Length > 0 && CommandRegistry.IsRelayEligible(args))
 {
@@ -43,15 +43,13 @@ static async Task<int> RunAsync(string[] args)
 
     var limitOption = new Option<int?>("--limit")
     {
-        Description = "Maximum number of results to return",
-        Recursive = true
+        Description = "Maximum number of results to return"
     };
 
     var rootCommand = new RootCommand("Reforge — Roslyn-powered semantic query and refactoring CLI for AI coding assistants")
     {
         solutionOption,
-        formatOption,
-        limitOption
+        formatOption
     };
 
     // One list, shared with the hot server (ServeCommand). The cold path registers every command;

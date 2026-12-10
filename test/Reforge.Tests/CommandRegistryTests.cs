@@ -106,8 +106,8 @@ public class CommandRegistryTests
     {
         var text = SkillCommand.Render();
 
-        Assert.Contains("- `reforge references <symbol>` ", text, StringComparison.Ordinal);
-        Assert.Contains("- `reforge ownership-violations --owner <value> --tables <value>` ", text, StringComparison.Ordinal);
+        Assert.Contains("- `reforge references <symbol> [--limit <n>]` ", text, StringComparison.Ordinal);
+        Assert.Contains("- `reforge ownership-violations --owner <value> --tables <value> [--limit <n>]` ", text, StringComparison.Ordinal);
         Assert.Contains("[--depth <n>]", text, StringComparison.Ordinal);
         Assert.Contains("[--list-groups]", text, StringComparison.Ordinal);
     }

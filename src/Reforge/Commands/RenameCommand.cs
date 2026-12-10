@@ -67,7 +67,7 @@ public static class RenameCommand
         });
     }
 
-    private static string? RazorViewBlocker(Solution solution, ISymbol symbol)
+    internal static string? RazorViewBlocker(Solution solution, ISymbol symbol, string action = "rename")
     {
         if (symbol.Kind is SymbolKind.Local or SymbolKind.Parameter || symbol.DeclaredAccessibility == Accessibility.Private)
             return null;
@@ -82,6 +82,6 @@ public static class RenameCommand
             .FirstOrDefault(p => SurfaceScoreEngine.RazorNames(p).Contains(viewName));
         return viewer is null
             ? null
-            : $"Cannot rename '{symbol.ToDisplayString()}': a Razor view in {viewer.Name} names '{viewName}', and views are outside the compilation.";
+            : $"Cannot {action} '{symbol.ToDisplayString()}': a Razor view in {viewer.Name} names '{viewName}', and views are outside the compilation.";
     }
 }

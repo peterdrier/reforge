@@ -4,7 +4,7 @@ using Reforge.Commands;
 namespace Reforge;
 
 /// <summary>
-/// The global options every command shares. Bundled so <see cref="CommandRegistry"/> can hand one
+/// The options several commands share. Bundled so <see cref="CommandRegistry"/> can hand one
 /// value to factories that need different subsets of them.
 /// </summary>
 public sealed record CommandOptions(
@@ -138,7 +138,7 @@ public static class CommandRegistry
     /// <c>args[0]</c>.
     /// </summary>
     /// <remarks>
-    /// The root's <c>--solution</c>, <c>--format</c> and <c>--limit</c> are <c>Recursive</c>, so
+    /// The root's <c>--solution</c> and <c>--format</c> are <c>Recursive</c>, so
     /// they parse before the subcommand too: <c>reforge --format json cycles</c> is a valid
     /// invocation whose first argument is an option. Testing <c>args[0]</c> would send every such
     /// call down the cold path while a server sits idle.
@@ -180,9 +180,10 @@ public static class CommandRegistry
     }
 
     /// <summary>
-    /// The root options that take a separate value. Kept here rather than read off the parser
-    /// because <see cref="FindCommandToken"/> runs before <c>System.CommandLine</c> loads; both
-    /// hosts declare exactly these three, and a fourth added there must be added here too.
+    /// The shared options that take a separate value. Kept here rather than read off the parser
+    /// because <see cref="FindCommandToken"/> runs before <c>System.CommandLine</c> loads; a new
+    /// one in the hosts must be added here too. <c>--limit</c> is per command, not a root option,
+    /// but stays so the value of a misplaced <c>--limit 5</c> is never read as the command.
     /// </summary>
     private static readonly string[] ValueTakingRootOptions = ["--solution", "--format", "--limit"];
 
@@ -215,41 +216,41 @@ public static class CommandRegistry
     /// </summary>
     public static Command Create(string name, CommandOptions o) => name switch
     {
-        "references" => ReferencesCommand.Create(o.Solution, o.Format, o.Limit),
-        "callers" => CallersCommand.Create(o.Solution, o.Format, o.Limit),
-        "implementations" => ImplementationsCommand.Create(o.Solution, o.Format, o.Limit),
-        "members" => MembersCommand.Create(o.Solution, o.Format, o.Limit),
-        "dependencies" => DependenciesCommand.Create(o.Solution, o.Format, o.Limit),
-        "injected" => InjectedCommand.Create(o.Solution, o.Format, o.Limit),
-        "inheritors" => InheritorsCommand.Create(o.Solution, o.Format, o.Limit),
-        "call-chain" => CallChainCommand.Create(o.Solution, o.Format, o.Limit),
-        "usages" => UsagesCommand.Create(o.Solution, o.Format, o.Limit),
-        "parameters" => ParametersCommand.Create(o.Solution, o.Format, o.Limit),
+        "references" => WithLimit(ReferencesCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "callers" => WithLimit(CallersCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "implementations" => WithLimit(ImplementationsCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "members" => WithLimit(MembersCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "dependencies" => WithLimit(DependenciesCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "injected" => WithLimit(InjectedCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "inheritors" => WithLimit(InheritorsCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "call-chain" => WithLimit(CallChainCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "usages" => WithLimit(UsagesCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "parameters" => WithLimit(ParametersCommand.Create(o.Solution, o.Format, o.Limit), o),
 
-        "dbset-usage" => DbSetUsageCommand.Create(o.Solution, o.Format, o.Limit),
-        "ownership-violations" => OwnershipViolationsCommand.Create(o.Solution, o.Format, o.Limit),
-        "service-map" => ServiceMapCommand.Create(o.Solution, o.Format, o.Limit),
+        "dbset-usage" => WithLimit(DbSetUsageCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "ownership-violations" => WithLimit(OwnershipViolationsCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "service-map" => WithLimit(ServiceMapCommand.Create(o.Solution, o.Format, o.Limit), o),
 
-        "health" => HealthCommand.Create(o.Solution, o.Format, o.Limit),
-        "snapshot" => SnapshotCommand.Create(o.Solution, o.Format, o.Limit),
-        "cycles" => CyclesCommand.Create(o.Solution, o.Format, o.Limit),
+        "health" => WithLimit(HealthCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "snapshot" => SnapshotCommand.Create(o.Solution, o.Format),
+        "cycles" => CyclesCommand.Create(o.Solution, o.Format),
 
-        "audit-auth" => AuditAuthCommand.Create(o.Solution, o.Format, o.Limit),
-        "audit-cache" => AuditCacheCommand.Create(o.Solution, o.Format, o.Limit),
-        "audit-immutable" => AuditImmutableCommand.Create(o.Solution, o.Format, o.Limit),
-        "audit-ef" => AuditEfCommand.Create(o.Solution, o.Format, o.Limit),
-        "audit-surface" => AuditSurfaceCommand.Create(o.Solution, o.Format, o.Limit),
-        "audit-downstream" => AuditDownstreamCommand.Create(o.Solution, o.Format, o.Limit),
-        "surface-score" => SurfaceScoreCommand.Create(o.Solution, o.Format, o.Limit),
-        "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format, o.Limit),
-        "misplaced" => MisplacedCommand.Create(o.Solution, o.Format, o.Limit),
+        "audit-auth" => WithLimit(AuditAuthCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "audit-cache" => WithLimit(AuditCacheCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "audit-immutable" => WithLimit(AuditImmutableCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "audit-ef" => WithLimit(AuditEfCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "audit-surface" => WithLimit(AuditSurfaceCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "audit-downstream" => WithLimit(AuditDownstreamCommand.Create(o.Solution, o.Format, o.Limit), o),
+        "surface-score" => SurfaceScoreCommand.Create(o.Solution, o.Format),
+        "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format),
+        "misplaced" => WithLimit(MisplacedCommand.Create(o.Solution, o.Format, o.Limit), o),
 
         "rename" => RenameCommand.Create(o.Solution, o.Format),
         "narrow-visibility" => NarrowVisibilityCommand.Create(o.Solution, o.Format),
         "prune-project-ref" => PruneProjectRefCommand.Create(o.Solution, o.Format),
         "remove-parameter" => RemoveParameterCommand.Create(o.Solution, o.Format),
 
-        "history" => HistoryCommand.Create(o.Solution, o.Format, o.Limit),
+        "history" => WithLimit(HistoryCommand.Create(o.Solution, o.Format, o.Limit), o),
 
         "skill" => SkillCommand.Create(),
         "install" => InstallCommand.Create(),
@@ -262,4 +263,14 @@ public static class CommandRegistry
         _ => throw new InvalidOperationException(
             $"Command '{name}' is listed in CommandRegistry.Specs but has no factory in CommandRegistry.Create.")
     };
+
+    /// <summary>
+    /// Offers <c>--limit</c> on a command that truncates its results by it. Attached per command,
+    /// not recursively on the root, so every other command rejects it.
+    /// </summary>
+    private static Command WithLimit(Command command, CommandOptions o)
+    {
+        command.Options.Add(o.Limit);
+        return command;
+    }
 }
