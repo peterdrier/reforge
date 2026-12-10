@@ -199,7 +199,7 @@ public static class CodeHealthAnalyzer
             double instability = (ca + ce) > 0 ? (double)ce / (ca + ce) : 0;
 
             // Cohesion (LCOM4-like)
-            var (cohesion, clusterCount) = await ComputeCohesionAsync(symbol, model, declNode, ct);
+            var (cohesion, clusterCount) = await ComputeCohesionAsync(symbol, model, ct);
 
             // Composite score
             int score = ComputeCompositeScore(maxCC, lines, ce, ca, cohesion);
@@ -326,7 +326,7 @@ public static class CodeHealthAnalyzer
     }
 
     private static async Task<(double Score, int ClusterCount)> ComputeCohesionAsync(
-        INamedTypeSymbol typeSymbol, SemanticModel model, SyntaxNode declNode, CancellationToken ct)
+        INamedTypeSymbol typeSymbol, SemanticModel model, CancellationToken ct)
     {
         // Get instance fields and properties (backing fields for auto-properties show up as property symbols)
         var instanceFields = typeSymbol.GetMembers()

@@ -18,7 +18,6 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     private async Task ScoreWriteCapableUsedReadOnlyAsync(
         List<ClassifiedType> classified,
-        Dictionary<string, ClassifiedType> typesByDisplay,
         Solution solution,
         ScoreReport report,
         CancellationToken ct)
@@ -30,7 +29,7 @@ public sealed partial class SurfaceScoreEngine
         //   - the full interface directly inherits a classified read-service interface, OR
         //   - a classified read-service interface with name "{full.Name}Read" or "Read{stripped}"
         //     lives in the same namespace.
-        var pairs = BuildFullToReadPairs(classified, typesByDisplay);
+        var pairs = BuildFullToReadPairs(classified);
         if (pairs.Count == 0) return;
 
         // For each full interface, collect the set of method (name, arity) tuples on the read
@@ -132,8 +131,7 @@ public sealed partial class SurfaceScoreEngine
     }
 
     internal static Dictionary<string, ClassifiedType> BuildFullToReadPairs(
-        List<ClassifiedType> classified,
-        Dictionary<string, ClassifiedType> typesByDisplay)
+        List<ClassifiedType> classified)
     {
         var pairs = new Dictionary<string, ClassifiedType>(StringComparer.Ordinal);
 
@@ -143,7 +141,7 @@ public sealed partial class SurfaceScoreEngine
             c.Type.TypeKind == TypeKind.Interface && c.Tags.Contains("readServiceInterface")).ToList();
         if (fullInterfaces.Count == 0 || readInterfaces.Count == 0) return pairs;
 
-        // Keyed by TypeKey for the same reason as typesByDisplay: a display name is unique per
+        // Keyed by TypeKey: a display name is unique per
         // assembly, not solution-wide.
         var readByDisplay = readInterfaces.ToDictionary(
             r => SolutionClassifier.TypeKey(r.Type), r => r, StringComparer.Ordinal);

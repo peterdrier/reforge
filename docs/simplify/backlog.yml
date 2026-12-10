@@ -92,7 +92,7 @@
     doc comment claiming only surface-score honours it is stale.
   risk: med
   effort: M
-  status: open
+  status: partial   # JsonOptions/JsonOptionsIgnoreNull shared across commands, stale doc comment fixed; the 4-shape emitter abstraction is still open.
 
 - id: S003
   title: Extract resolve-or-explain so command files start at "I have a symbol"
@@ -189,7 +189,7 @@
     child as best effort. Deleting them is not behavior-preserving; see as-is.md weirdness #7.
   risk: low
   effort: S
-  status: partial   # Unused locals and the CS8604 are gone; BuildFullToReadPairs still takes an unread typesByDisplay.
+  status: done   # Unused locals, CS8604 and unread private parameters gone; SectionShapeAnalyzer.AnalyzeAsync keeps its unread config (public, test callers).
 
 - id: S009
   title: CI that builds, tests, and runs the dead-code scan
@@ -202,7 +202,7 @@
     backlog from needing a third pass. Land after S001/S004 so the gate starts green.
   risk: low
   effort: M
-  status: done   # ci.yml, then #107 (.editorconfig, AnalysisLevel=latest, zero warnings). jb inspectcode not adopted.
+  status: done   # ci.yml, then #107 (.editorconfig, AnalysisLevel=latest, zero warnings). jb inspectcode not adopted. TreatWarningsAsErrors on Reforge and Reforge.Tests.
 
 - id: S010
   title: Generate the skill doc and README command table from the registry

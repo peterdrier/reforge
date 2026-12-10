@@ -2,7 +2,6 @@ using System.CommandLine;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace Reforge.Commands;
 
@@ -16,13 +15,6 @@ namespace Reforge.Commands;
 /// </remarks>
 public static class MisplacedCommand
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
     {
         var configOption = new Option<string?>("--config")
@@ -242,6 +234,6 @@ public static class MisplacedCommand
                 .Select(p => new { section = p.Section, fanIn = p.FanIn, fanOut = p.FanOut })
                 .ToArray()
         };
-        Console.WriteLine(JsonSerializer.Serialize(output, JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(output, OutputFormatter.JsonOptionsIgnoreNull));
     }
 }

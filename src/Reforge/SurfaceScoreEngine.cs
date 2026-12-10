@@ -137,7 +137,7 @@ public sealed partial class SurfaceScoreEngine
 
         // Pass 4 — write-capable interface used read-only. Needs the semantic model and
         // is the most expensive pass, so it runs last.
-        await ScoreWriteCapableUsedReadOnlyAsync(classified, typesByDisplay, solution, report, ct);
+        await ScoreWriteCapableUsedReadOnlyAsync(classified, solution, report, ct);
 
         // Cross-cutting: duplicate DbSet owners (resource ownership), one-implementation interfaces.
         ScoreDuplicateDbSetOwners(classified, solution, report, ct);

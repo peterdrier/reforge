@@ -56,7 +56,7 @@ public static class UsagesCommand
                             // Namespace filter: find the containing type and check its namespace
                             if (namespaceFilter is not null)
                             {
-                                var containingNs = GetContainingNamespace(node, location, solution);
+                                var containingNs = GetContainingNamespace(node);
                                 if (containingNs is null ||
                                     !containingNs.StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase))
                                     continue;
@@ -158,7 +158,7 @@ public static class UsagesCommand
         return "reference";
     }
 
-    private static string? GetContainingNamespace(SyntaxNode node, Location location, Solution solution)
+    private static string? GetContainingNamespace(SyntaxNode node)
     {
         // Walk up the syntax tree to find the containing type declaration,
         // then determine its namespace from the semantic model if possible.

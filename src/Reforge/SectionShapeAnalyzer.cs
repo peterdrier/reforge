@@ -277,7 +277,7 @@ public static class SectionShapeAnalyzer
             Dictionary<string, ClassifiedType> typesByDisplay, string dir, CancellationToken ct)
     {
         var result = new Dictionary<string, (List<CrossSectionUse>, List<CrossSectionUse>)>(StringComparer.OrdinalIgnoreCase);
-        var pairs = SurfaceScoreEngine.BuildFullToReadPairs(classified, typesByDisplay);
+        var pairs = SurfaceScoreEngine.BuildFullToReadPairs(classified);
         if (pairs.Count == 0) return result;
 
         var readNamesByFull = pairs.ToDictionary(
