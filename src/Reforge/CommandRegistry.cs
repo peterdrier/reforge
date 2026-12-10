@@ -24,8 +24,9 @@ public sealed record CommandOptions(
 /// the server (and the MCP server) registers it. Ineligible commands are the ones that cannot
 /// meaningfully run inside a server process: <c>serve</c> and <c>mcp</c> would nest a server,
 /// <c>stop</c> would kill the one being used, <c>install</c> and <c>request</c> write outside the
-/// repo, <c>skill</c> just prints a document, and <c>history</c> builds other commits rather than
-/// the loaded workspace. Registering an ineligible command on the server is not merely useless —
+/// repo, <c>skill</c> just prints a document, <c>history</c> builds other commits rather than
+/// the loaded workspace, and the transforms write source files the server's cached solution would
+/// then no longer match. Registering an ineligible command on the server is not merely useless —
 /// the client never relays it, so the registration is unreachable.
 /// </param>
 /// <param name="Category">The <c>reforge skill</c> heading this command is listed under.</param>
@@ -90,6 +91,12 @@ public static class CommandRegistry
         new("section-shape", RelayEligible: true, Audits),
         new("misplaced", RelayEligible: true, Audits),
 
+        // Phase 2 — mechanical transforms. Never relayed: they write the files a server has cached.
+        new("rename", RelayEligible: false, Transforms),
+        new("narrow-visibility", RelayEligible: false, Transforms),
+        new("prune-project-ref", RelayEligible: false, Transforms),
+        new("remove-parameter", RelayEligible: false, Transforms),
+
         // History — builds other commits in worktrees and runs child processes; never relayed
         new("history", RelayEligible: false, Health),
 
@@ -106,6 +113,7 @@ public static class CommandRegistry
     private const string Ownership = "Service ownership analysis";
     private const string Health = "Code health";
     private const string Audits = "Audits and scoring";
+    private const string Transforms = "Mechanical transforms";
     private const string Setup = "Help and setup";
     private const string Servers = "Hot server and MCP";
 
@@ -236,6 +244,11 @@ public static class CommandRegistry
         "surface-score" => SurfaceScoreCommand.Create(o.Solution, o.Format),
         "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format),
         "misplaced" => WithLimit(MisplacedCommand.Create(o.Solution, o.Format, o.Limit), o),
+
+        "rename" => RenameCommand.Create(o.Solution, o.Format),
+        "narrow-visibility" => NarrowVisibilityCommand.Create(o.Solution, o.Format),
+        "prune-project-ref" => PruneProjectRefCommand.Create(o.Solution, o.Format),
+        "remove-parameter" => RemoveParameterCommand.Create(o.Solution, o.Format),
 
         "history" => WithLimit(HistoryCommand.Create(o.Solution, o.Format, o.Limit), o),
 
