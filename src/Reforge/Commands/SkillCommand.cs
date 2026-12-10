@@ -161,7 +161,9 @@ public static class SkillCommand
           //   newRepositoryImplementation (15), controllerAction (8),
           //   backgroundJob (12), duplicateDbSetOwner (20)
           //
-          // Dependency use (constructor injection across sections):
+          // Dependency use (constructor injection across sections). An interface no
+          // classification names is priced by what it publishes: crossSectionFullService when a
+          // member writes, crossSectionReadInterface otherwise.
           //   sameSectionReadService (0), crossSectionReadInterface (6),
           //   crossSectionFullService (28), crossSectionConcreteService (48),
           //   crossSectionRepository (75),
@@ -175,7 +177,9 @@ public static class SkillCommand
           //     on the injected dep also exists on the read interface)
           //
           // Signature shape (per method):
-          //   methodParameterOverflow (1, per param beyond 2), booleanParameter (3),
+          //   methodParameterOverflow (1, per param beyond 2),
+          //   booleanParameter (3 per bool or two-value enum; one that steers a write pays
+          //     "booleanParameterWritePoints", a top-level setting, default 20),
           //   tupleReturn (4), optionsBag (8), oneImplementationInterface (12)
           "weights": {
             "crossSectionRepository": 25,
