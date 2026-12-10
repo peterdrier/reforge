@@ -7,8 +7,10 @@ namespace Reforge;
 // bags. The shape of a published signature, not its body.
 public sealed partial class SurfaceScoreEngine
 {
-    private async Task ScoreSignatureShape(List<ClassifiedType> classified, ScoreReport report, CancellationToken ct)
+    private async Task ScoreSignatureShape(List<ClassifiedType> classified, ScoreReport report,
+        Solution solution, MethodBehaviourMap behaviour, CancellationToken ct)
     {
+        var writeFlags = await WriteFlagsAsync(classified, solution, behaviour, ct);
         var overflowWeight = _config.Weight("methodParameterOverflow");
         var boolWeight = _config.Weight("booleanParameter");
         var tupleWeight = _config.Weight("tupleReturn");
@@ -45,11 +47,15 @@ public sealed partial class SurfaceScoreEngine
                         $"{m.Name}({parameterCount} params)");
                 }
 
-                // Bool parameters, nullable or not: bool? is the same flag with a third state.
+                // Flag parameters: a bool, nullable or not (bool? is the same flag with a third
+                // state), or a two-value enum. One that steers a write is priced as the second
+                // operation it hides.
                 foreach (var p in m.Parameters)
                 {
-                    if (ImplementationComplexity.Underlying(p.Type).SpecialType == SpecialType.System_Boolean && boolWeight > 0)
-                        AddEntry(report, c.Group, "booleanParameter", boolWeight, m, file, line, $"{m.Name}({p.Name})");
+                    if (boolWeight <= 0 || !ImplementationComplexity.IsFlagType(p.Type)) continue;
+                    bool steersWrite = writeFlags.Contains((MethodBehaviourMap.Key(m), p.Ordinal));
+                    AddEntry(report, c.Group, "booleanParameter", steersWrite ? _config.BooleanParameterWritePoints : boolWeight,
+                        m, file, line, steersWrite ? $"{m.Name}({p.Name}; steers a write)" : $"{m.Name}({p.Name})");
                 }
 
                 // Tuple return.
@@ -62,7 +68,39 @@ public sealed partial class SurfaceScoreEngine
             }
         }
 
-        await Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// The flag parameters that steer a write, as (method, parameter position): on every corpus
+    /// method that writes and is steered by one, and on each interface member such a method
+    /// implements, since an interface method has no body to read it from.
+    /// </summary>
+    private static async Task<HashSet<(string Method, int Ordinal)>> WriteFlagsAsync(List<ClassifiedType> classified,
+        Solution solution, MethodBehaviourMap behaviour, CancellationToken ct)
+    {
+        var flags = new HashSet<(string, int)>();
+        foreach (var c in classified)
+        {
+            if (c.Type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
+            foreach (var m in c.Type.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (m.MethodKind != MethodKind.Ordinary || m.IsImplicitlyDeclared) continue;
+                if (!m.Parameters.Any(p => ImplementationComplexity.IsFlagType(p.Type)) || !behaviour.IsWrite(m)) continue;
+                if (GetMethodSyntax(m, ct) is not { } syntax || solution.GetDocument(syntax.SyntaxTree) is not { } doc) continue;
+                if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
+
+                var steering = ImplementationComplexity.SteeringParameters(m, syntax, model);
+                var ordinals = m.Parameters.Where(p => ImplementationComplexity.IsFlagType(p.Type) && steering.Contains(p.Name))
+                    .Select(p => p.Ordinal).ToList();
+                if (ordinals.Count == 0) continue;
+
+                foreach (var ordinal in ordinals) flags.Add((MethodBehaviourMap.Key(m), ordinal));
+                foreach (var im in c.Type.AllInterfaces.SelectMany(i => i.GetMembers()).OfType<IMethodSymbol>())
+                    if (SymbolEqualityComparer.Default.Equals(c.Type.FindImplementationForInterfaceMember(im), m))
+                        foreach (var ordinal in ordinals) flags.Add((MethodBehaviourMap.Key(im), ordinal));
+            }
+        }
+        return flags;
     }
 
     private static ITypeSymbol UnwrapTaskLike(ITypeSymbol t)

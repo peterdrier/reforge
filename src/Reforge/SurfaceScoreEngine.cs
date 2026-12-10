@@ -133,7 +133,7 @@ public sealed partial class SurfaceScoreEngine
         await ScoreProjectReferencesAsync(solution, report, pricedSectionPairs, structure, ct);
 
         // Pass 3 — signature shape (surface axis)
-        await ScoreSignatureShape(classified, report, ct);
+        await ScoreSignatureShape(classified, report, solution, behaviour, ct);
 
         // Pass 4 — write-capable interface used read-only. Needs the semantic model and
         // is the most expensive pass, so it runs last.

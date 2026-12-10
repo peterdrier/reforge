@@ -419,11 +419,10 @@ public class GateOneFixtureTests
     /// rediscover it. Which answer a pair got is <see cref="CheapestFix_NeverLowersTheScore"/>'s and
     /// <see cref="KnownGameableFixtures_StillLowerTheScore"/>'s to report, not this method's.
     ///
-    /// <para>A rule may have more than one pair, and <c>booleanParameter</c> does: the same edit is
-    /// gated under one choice of identifier and gameable under another, so a single pair would have
-    /// reported whichever answer its author happened to write. Set semantics are right here —
-    /// coverage is per rule — but the verdict is per pair, which is why the two verdict tests read
-    /// pairs and this one reads rules.</para>
+    /// <para>A rule may have more than one pair, since the same edit can be gated under one choice
+    /// of identifier and gameable under another. Set semantics are right here — coverage is per
+    /// rule — but the verdict is per pair, which is why the two verdict tests read pairs and this
+    /// one reads rules.</para>
     /// </summary>
     private static HashSet<string> CoveredRules()
     {

@@ -797,6 +797,62 @@ public static class ImplementationComplexity
     }
 
     /// <summary>
+    /// A type that carries a two-way choice: a bool, nullable or not, or an enum with exactly two
+    /// members. Spelling <c>true</c>/<c>false</c> as <c>Send</c>/<c>Skip</c> names the choice; it is
+    /// the same choice.
+    /// </summary>
+    public static bool IsFlagType(ITypeSymbol type)
+    {
+        type = Underlying(type);
+        if (type.SpecialType == SpecialType.System_Boolean) return true;
+        return type.TypeKind == TypeKind.Enum && !IsFlagsEnum(type)
+            && type.GetMembers().OfType<IFieldSymbol>().Count(f => f.IsConst) == 2;
+    }
+
+    /// <summary>
+    /// The parameters a body is steered by: named in a condition it branches on, or handed on to
+    /// another member of the same type, which then does the branching. A parameter that is only
+    /// stored, returned or passed to a collaborator is data.
+    /// </summary>
+    public static IReadOnlySet<string> SteeringParameters(IMethodSymbol m, BaseMethodDeclarationSyntax syntax, SemanticModel model)
+    {
+        var steering = new HashSet<string>(StringComparer.Ordinal);
+        SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody?.Expression;
+        if (body is null) return steering;
+        var parameters = m.Parameters.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+        foreach (var id in BranchedOn(body).SelectMany(c => c.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()))
+            if (parameters.Contains(id.Identifier.Text)) steering.Add(id.Identifier.Text);
+
+        foreach (var inv in body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+        {
+            var handedOn = inv.ArgumentList.Arguments.Select(a => a.Expression).OfType<IdentifierNameSyntax>()
+                .Where(id => parameters.Contains(id.Identifier.Text) && !steering.Contains(id.Identifier.Text)).ToList();
+            if (handedOn.Count == 0) continue;
+            if (model.GetSymbolInfo(inv).Symbol is IMethodSymbol callee
+                && SymbolEqualityComparer.Default.Equals(callee.ContainingType?.OriginalDefinition, m.ContainingType.OriginalDefinition))
+                foreach (var id in handedOn) steering.Add(id.Identifier.Text);
+        }
+        return steering;
+    }
+
+    /// <summary>
+    /// The enum parameters of three or more members that the body branches on, by type name: mode
+    /// selectors whatever they are called. A two-member enum is a flag (<see cref="IsFlagType"/>) and
+    /// a <c>[Flags]</c> enum is <c>flagsControlFlow</c>'s.
+    /// </summary>
+    public static IReadOnlyList<string> BranchedOnEnums(IMethodSymbol m, BaseMethodDeclarationSyntax syntax)
+    {
+        SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody?.Expression;
+        if (body is null) return [];
+        var branched = BranchedOn(body).SelectMany(c => c.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            .Select(id => id.Identifier.Text).ToHashSet(StringComparer.Ordinal);
+        return m.Parameters
+            .Where(p => Underlying(p.Type) is { TypeKind: TypeKind.Enum } type && !IsFlagsEnum(type) && !IsFlagType(type) && branched.Contains(p.Name))
+            .Select(p => Underlying(p.Type).Name).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
     /// The mode selectors a method takes, named for the report: an action/mode enum parameter; a
     /// string or integer parameter named like a mode that the body compares against literals (the
     /// same choice with its type taken away); and an action/mode enum read off a parameter object
