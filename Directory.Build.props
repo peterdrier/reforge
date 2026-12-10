@@ -4,6 +4,7 @@
        analysis fixtures: their compiler settings are part of what the tests assert. -->
   <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Reforge' Or '$(MSBuildProjectName)' == 'Reforge.Tests'">
     <AnalysisLevel>latest</AnalysisLevel>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 
 </Project>

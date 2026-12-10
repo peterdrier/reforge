@@ -1,6 +1,5 @@
 using System.CommandLine;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
@@ -9,13 +8,6 @@ namespace Reforge.Commands;
 
 public static class AuditDownstreamCommand
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
-
     public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
     {
         var typeArg = new Argument<string>("class")
@@ -630,7 +622,7 @@ public static class AuditDownstreamCommand
             total = reports.Count,
             totalBeforeLimit
         };
-        Console.WriteLine(JsonSerializer.Serialize(payload, JsonOptions));
+        Console.WriteLine(JsonSerializer.Serialize(payload, OutputFormatter.JsonOptionsIgnoreNull));
     }
 
     private record MethodDownstreamReport(

@@ -215,8 +215,10 @@ public static class SkillCommand
         ```
         --solution <path>                 # Explicit solution path. If omitted, searches upward for .slnx/.sln
         --format <compact|json|markdown>  # Output format (default: compact; markdown: surface-score, section-shape)
-        --limit <n>                       # Maximum number of results to return
+        --limit <n>                       # Cap results; only on commands that list [--limit <n>] above
         ```
+
+        `--solution` and `--format` are global. `--limit` is per-command: any other command rejects it.
 
         ## Output Format
 

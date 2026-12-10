@@ -97,7 +97,7 @@ public static class ServiceMapCommand
 
                 if (format == OutputFormat.Json)
                 {
-                    WriteJson(services, totalCount, limit.HasValue && totalCount > services.Count ? totalCount : (int?)null);
+                    WriteJson(services, limit.HasValue && totalCount > services.Count ? totalCount : (int?)null);
                 }
                 else
                 {
@@ -135,7 +135,7 @@ public static class ServiceMapCommand
         }
     }
 
-    private static void WriteJson(List<ServiceInfo> services, int total, int? totalBeforeLimit)
+    private static void WriteJson(List<ServiceInfo> services, int? totalBeforeLimit)
     {
         if (totalBeforeLimit.HasValue)
         {
