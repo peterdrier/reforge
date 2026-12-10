@@ -55,7 +55,10 @@ public static class WorkspaceHelper
         var messages = new List<string>();
         _loadFailureMessages = messages;
         LastOpened = null;
-        var workspace = MSBuildWorkspace.Create();
+        var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (Environment.GetEnvironmentVariable("REFORGE_CONFIGURATION") is { Length: > 0 } configuration)
+            properties["Configuration"] = configuration;
+        var workspace = MSBuildWorkspace.Create(properties);
         workspace.RegisterWorkspaceFailedHandler(e =>
         {
             if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure)
