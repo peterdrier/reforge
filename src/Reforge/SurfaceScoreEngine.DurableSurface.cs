@@ -73,7 +73,7 @@ public sealed partial class SurfaceScoreEngine
     {
         var readWeight = _config.Weight("exportedReadMethod");
         var writeWeight = _config.Weight("exportedWriteMethod");
-        var unusedWeight = _config.Weight("exportedUnusedExternally");
+        var unusedWeight = UnusedExternallyWeight;
         bool publishesWrite = false;
 
         foreach (var m in MethodBehaviourAnalyzer.CorpusMethods(c.Type))
@@ -105,6 +105,12 @@ public sealed partial class SurfaceScoreEngine
             published.Add(c.Type.Name);
         }
     }
+
+    /// <summary>
+    /// What an exported method nothing else in the solution names pays on top of its own charge:
+    /// nothing in library mode, where its consumers are outside the solution.
+    /// </summary>
+    private int UnusedExternallyWeight => _config.LibraryMode ? 0 : _config.Weight("exportedUnusedExternally");
 
     /// <summary>
     /// Whether an exported interface in the solution already pays for <paramref name="m"/>. A generated

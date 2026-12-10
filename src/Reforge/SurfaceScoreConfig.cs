@@ -80,6 +80,14 @@ public sealed class SurfaceScoreConfig
     public int ContractsAssemblyMultiplier { get; set; } = 1;
 
     /// <summary>
+    /// Scores the solution as a library: <c>exportedUnusedExternally</c> is not charged. The rule
+    /// reads "no other production assembly names it" as "nobody uses it", which holds for an
+    /// application and is false for a package whose consumers are outside the solution, where it
+    /// charges the whole public API. Off by default; <c>--library</c> turns it on for one run.
+    /// </summary>
+    public bool LibraryMode { get; set; }
+
+    /// <summary>
     /// The method complexity <c>methodComplexity</c> charges linearly up to. Past it each declaration
     /// also pays <see cref="ComplexityTaxPercent"/>% of the excess raised to
     /// <see cref="ComplexityTaxExponent"/>, so a method far past it is cheapest split into pieces near

@@ -4,7 +4,7 @@ What changed and why. Newest first.
 
 ## [Unreleased]
 
-- **New commands.** `reforge mcp` serves queries and scoring over MCP from a hot workspace. `reforge history` builds a score history on any platform (`--jobs`, `--html`, `--blame`). Eight transforms (`rename`, `narrow-visibility`, `prune-project-ref`, `remove-parameter`, `narrow-interface`, `extract-interface`, `inject`, `move-method`) print a diff and write only with `--apply`, once the result compiles.
+- **New commands.** `reforge mcp` serves queries and scoring over MCP from a hot workspace. `reforge history` builds a score history on any platform (`--jobs`, `--html`, `--blame`). Eight transforms (`rename`, `narrow-visibility`, `prune-project-ref`, `remove-parameter`, `narrow-interface`, `extract-interface`, `inject`, `move-method`) print a diff and write only with `--apply`, once the result compiles. `surface-score --library` (or `"libraryMode": true`) scores a package: `exportedUnusedExternally` is not charged, since its consumers are outside the solution.
 - **Scores change (`scoringVersion` 4), so re-score baselines.** Red-team loopholes are closed (hidden dependencies and selectors, writes behind helpers, casts, DbSet helpers, parameter bags and factories, no-op stubs). Core layers no longer fold as satellites, `test/` directories count as tests, multi-targeted projects count once, and NuGet warnings no longer make a build unclean.
 - **`--limit` is rejected where it was ignored** (it now follows a command that truncates), and the hot server applies file edits incrementally without crashing on a failed reload.
 

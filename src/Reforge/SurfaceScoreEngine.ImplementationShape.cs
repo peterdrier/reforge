@@ -147,7 +147,7 @@ public sealed partial class SurfaceScoreEngine
         if (c.Tags.Contains("controller")) return _config.Weight("controllerAction");
         if (c.Tags.Contains("backgroundJob")) return 0;
         return _config.Weight(behaviour.IsWrite(m) ? "exportedWriteMethod" : "exportedReadMethod")
-            + (behaviour.IsUsedExternally(m) ? 0 : _config.Weight("exportedUnusedExternally"));
+            + (behaviour.IsUsedExternally(m) ? 0 : UnusedExternallyWeight);
     }
 
     /// <summary>

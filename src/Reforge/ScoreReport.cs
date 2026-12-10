@@ -99,6 +99,8 @@ public sealed class ScoreReport
     public List<string> DuplicateOwners { get; } = new();
     public List<ScoreDiagnostic> Diagnostics { get; } = new();
     public string? ConfigPath { get; set; }
+    /// <summary>Whether the run scored the solution as a library (see <see cref="SurfaceScoreConfig.LibraryMode"/>).</summary>
+    public bool LibraryMode { get; init; }
     public int TypesAnalyzed { get; set; }
     /// <summary>
     /// Solution-level size/complexity rollup, over the pooled sample rather than an average of the

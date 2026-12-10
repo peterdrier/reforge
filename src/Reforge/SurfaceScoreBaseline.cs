@@ -107,6 +107,26 @@ public static class SurfaceScoreBaseline
                $"{ScoringVersion}, so its totals do not compare; rescore the baseline commit with this reforge version. No comparison made.";
     }
 
+    /// <summary>
+    /// Why a baseline's totals cannot be compared with this run's, or null when they can: one was
+    /// scored in library mode and the other was not, so <c>exportedUnusedExternally</c> is in one
+    /// total and missing from the other.
+    /// </summary>
+    public static string? ModeMismatch(string baselineJsonPath, bool libraryMode)
+    {
+        bool baselineLibrary;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
+            baselineLibrary = doc.RootElement.TryGetProperty("libraryMode", out var v) && v.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return null; }
+        if (baselineLibrary == libraryMode) return null;
+        string Mode(bool library) => library ? "library" : "application";
+        return $"--baseline '{baselineJsonPath}' was scored in {Mode(baselineLibrary)} mode and this run is in {Mode(libraryMode)} mode, " +
+               "so its totals do not compare; rescore the baseline commit in the same mode. No comparison made.";
+    }
+
     public static BaselineComparison Compare(ScoreReport now, string baselineJsonPath)
     {
         var json = File.ReadAllText(baselineJsonPath);

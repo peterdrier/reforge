@@ -110,6 +110,8 @@ internal static class SurfaceScoreJsonFormatter
         {
             command = "surface-score",
             scoringVersion = SurfaceScoreBaseline.ScoringVersion,
+            // Present only in library mode, so an application-mode report is unchanged.
+            libraryMode = report.LibraryMode ? true : (bool?)null,
             total = report.Total,
             surfaceTotal = report.SurfaceTotal,
             implementationShapeTotal = report.ImplementationShapeTotal,
