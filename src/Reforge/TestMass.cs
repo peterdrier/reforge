@@ -73,12 +73,13 @@ public static class TestMassAnalyzer
         var unattributed = new List<string>();
         int solutionLoc = 0, solutionFiles = 0, solutionProjects = 0, solutionMethods = 0;
 
-        foreach (var project in SolutionWalker.DistinctProjects(solution))
+        foreach (var group in SolutionWalker.GroupByProjectFile(solution))
         {
             if (ct.IsCancellationRequested) break;
+            var project = group[0];
             if (!SolutionClassifier.IsTestProject(project)) continue;
 
-            var (projectLoc, projectFiles, projectMethods) = await MeasureAsync(project, ct);
+            var (projectLoc, projectFiles, projectMethods) = await MeasureAsync(group, ct);
             if (projectFiles == 0) continue;
 
             solutionLoc += projectLoc;
@@ -121,12 +122,13 @@ public static class TestMassAnalyzer
             if (c.Type.ContainingAssembly?.Name is { } assembly) sectionByAssembly[assembly] = c.Group;
 
         var result = new Dictionary<string, List<(string, string)>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var project in SolutionWalker.DistinctProjects(solution))
+        foreach (var group in SolutionWalker.GroupByProjectFile(solution))
         {
+            var project = group[0];
             if (!SolutionClassifier.IsTestProject(project)) continue;
             if (Attribute(project, solution, sectionByAssembly) is not { } section) continue;
             if (!result.TryGetValue(section, out var files)) result[section] = files = new List<(string, string)>();
-            foreach (var document in HandwrittenDocuments(project))
+            foreach (var document in HandwrittenDocuments(group))
                 files.Add((document.FilePath!, (await document.GetTextAsync(ct)).ToString()));
         }
         return result;
@@ -144,10 +146,10 @@ public static class TestMassAnalyzer
     /// Non-blank lines, file count and test methods for one test project, excluding generated files
     /// (the same exclusion <see cref="SectionMetricsAnalyzer"/> applies to production code).
     /// </summary>
-    private static async Task<(int Loc, int Files, int Methods)> MeasureAsync(Project project, CancellationToken ct)
+    private static async Task<(int Loc, int Files, int Methods)> MeasureAsync(IReadOnlyList<Project> copies, CancellationToken ct)
     {
         int loc = 0, files = 0, methods = 0;
-        foreach (var document in HandwrittenDocuments(project))
+        foreach (var document in HandwrittenDocuments(copies))
         {
             if (ct.IsCancellationRequested) break;
             var text = await document.GetTextAsync(ct);
@@ -161,6 +163,15 @@ public static class TestMassAnalyzer
             methods += attributed.Count(m => IsTestMethod(m, model));
         }
         return (loc, files, methods);
+    }
+
+    private static IEnumerable<Document> HandwrittenDocuments(IReadOnlyList<Project> copies)
+    {
+        var seen = new HashSet<string>(SolutionWalker.PathComparer);
+        foreach (var project in copies)
+            foreach (var document in HandwrittenDocuments(project))
+                if (seen.Add(Path.GetFullPath(document.FilePath!)))
+                    yield return document;
     }
 
     /// <summary>xUnit, NUnit and MSTest test attributes, by fully qualified name.</summary>

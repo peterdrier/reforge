@@ -38,7 +38,8 @@ public static class SolutionWalker
     public static async IAsyncEnumerable<SolutionDocument> ProductionDocumentsAsync(
         Solution solution, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        foreach (var project in DistinctProjects(solution))
+        var seenPaths = new HashSet<string>(PathComparer);
+        foreach (var project in solution.Projects)
         {
             // Throw, do not `yield break`. Ending the sequence early turns cancellation into a
             // normal end-of-input, and every caller here accumulates findings and then formats
@@ -57,6 +58,10 @@ public static class SolutionWalker
             foreach (var document in project.Documents)
             {
                 ct.ThrowIfCancellationRequested();
+                // Multi-targeted projects load the same source file once per target framework;
+                // yield shared files once while still visiting target-specific files from other copies.
+                if (document.FilePath is { Length: > 0 } fp && !seenPaths.Add(Path.GetFullPath(fp)))
+                    continue;
 
                 var root = await document.GetSyntaxRootAsync(ct);
                 var model = await document.GetSemanticModelAsync(ct);
@@ -67,36 +72,47 @@ public static class SolutionWalker
         }
     }
 
+    internal static StringComparer PathComparer =>
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     /// <summary>
-    /// The solution's projects, each project file once. MSBuildWorkspace loads a multi-targeted project
-    /// once per target framework, every copy with the same <see cref="Project.FilePath"/>, so a walk
-    /// over <see cref="Solution.Projects"/> counts its files, LOC and findings once per target. Of the
-    /// copies the one with the most documents is kept, ties to the ordinally first name, at the first
-    /// copy's position. Projects without a file path (ad-hoc) are never merged.
+    /// Groups multi-targeted copies that share a <see cref="Project.FilePath"/> while keeping the
+    /// preferred copy (most documents, ties by ordinal name) first. Projects without a file path
+    /// (ad-hoc) stay in singleton groups.
     /// </summary>
-    public static IReadOnlyList<Project> DistinctProjects(Solution solution)
+    public static IReadOnlyList<IReadOnlyList<Project>> GroupByProjectFile(Solution solution)
     {
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var position = new Dictionary<string, int>(comparer);
-        var result = new List<Project>();
+        var position = new Dictionary<string, int>(PathComparer);
+        var groups = new List<List<Project>>();
         foreach (var project in solution.Projects)
         {
             if (project.FilePath is null)
             {
-                result.Add(project);
+                groups.Add([project]);
                 continue;
             }
             var key = Path.GetFullPath(project.FilePath);
             if (!position.TryGetValue(key, out var i))
             {
-                position[key] = result.Count;
-                result.Add(project);
+                position[key] = groups.Count;
+                groups.Add([project]);
             }
-            else if (Preferred(project, result[i]))
-                result[i] = project;
+            else
+            {
+                var group = groups[i];
+                if (Preferred(project, group[0])) group.Insert(0, project);
+                else group.Add(project);
+            }
         }
-        return result;
+        return groups;
     }
+
+    /// <summary>
+    /// The solution's projects, each project file once: the preferred copy from each group in
+    /// <see cref="GroupByProjectFile"/>.
+    /// </summary>
+    public static IReadOnlyList<Project> DistinctProjects(Solution solution) =>
+        GroupByProjectFile(solution).Select(g => g[0]).ToList();
 
     private static bool Preferred(Project candidate, Project kept)
     {

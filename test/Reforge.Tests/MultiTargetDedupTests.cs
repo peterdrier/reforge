@@ -253,6 +253,73 @@ public class MultiTargetDedupTests
 
             Assert.Equal(new[] { "Lib/Common.cs", "Lib/Legacy.cs", "Lib/Modern.cs" }, graph.Files.Order(StringComparer.Ordinal));
             Assert.Equal(3, graph.ClassCount);
+
+            var walked = new List<string>();
+            await foreach (var doc in SolutionWalker.ProductionDocumentsAsync(solution))
+                walked.Add(Path.GetFileName(doc.Document.FilePath!));
+            Assert.Equal(new[] { "Common.cs", "Legacy.cs", "Modern.cs" }, walked.Order(StringComparer.Ordinal));
+
+            var snap = (await SnapshotAnalyzer.AnalyzeAsync(solution, CancellationToken.None, new BuildHealth(false, 0, 0, false))).Record;
+            Assert.Equal(3, snap.Classes);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public async Task TestMass_PreservesTargetSpecificTestFiles_WhileCountingOneTestProject()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "reforge-mt-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dir, "Lib"));
+        Directory.CreateDirectory(Path.Combine(dir, "Lib.Tests"));
+        try
+        {
+            var prodCsproj = Path.Combine(dir, "Lib", "Lib.csproj");
+            var testCsproj = Path.Combine(dir, "Lib.Tests", "Lib.Tests.csproj");
+            var prodFile = Path.Combine(dir, "Lib", "Core.cs");
+            var common = Path.Combine(dir, "Lib.Tests", "CommonTests.cs");
+            var legacy = Path.Combine(dir, "Lib.Tests", "LegacyTests.cs");
+            var modern = Path.Combine(dir, "Lib.Tests", "ModernTests.cs");
+            File.WriteAllText(prodFile, "namespace Lib; public class Core { }");
+            File.WriteAllText(common, "using Xunit; namespace Lib.Tests; public class CommonTests { [Fact] public void A() { } }");
+            File.WriteAllText(legacy, "using Xunit; namespace Lib.Tests; public class LegacyTests { [Fact] public void B() { } }");
+            File.WriteAllText(modern, "using Xunit; namespace Lib.Tests; public class ModernTests { [Fact] public void C() { } }");
+
+            using var workspace = new AdhocWorkspace();
+            var prodId = ProjectId.CreateNewId("Lib");
+            var t1 = ProjectId.CreateNewId("Lib.Tests(net472)");
+            var t2 = ProjectId.CreateNewId("Lib.Tests(net10.0)");
+            var refs = (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? "")
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Where(p => p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+                .Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+
+            static DocumentInfo Doc(ProjectId pid, string path) =>
+                DocumentInfo.Create(DocumentId.CreateNewId(pid), Path.GetFileName(path), filePath: path,
+                    loader: TextLoader.From(TextAndVersion.Create(Microsoft.CodeAnalysis.Text.SourceText.From(File.ReadAllText(path)), VersionStamp.Create(), path)));
+
+            var solution = workspace.AddSolution(SolutionInfo.Create(SolutionId.CreateNewId(), VersionStamp.Create(),
+                filePath: Path.Combine(dir, "Test.slnx"),
+                projects:
+                [
+                    ProjectInfo.Create(prodId, VersionStamp.Create(), "Lib", "Lib", LanguageNames.CSharp, filePath: prodCsproj,
+                        documents: [Doc(prodId, prodFile)], metadataReferences: refs),
+                    ProjectInfo.Create(t1, VersionStamp.Create(), "Lib.Tests(net472)", "Lib.Tests", LanguageNames.CSharp, filePath: testCsproj,
+                        documents: [Doc(t1, common), Doc(t1, legacy)], projectReferences: [new ProjectReference(prodId)], metadataReferences: refs),
+                    ProjectInfo.Create(t2, VersionStamp.Create(), "Lib.Tests(net10.0)", "Lib.Tests", LanguageNames.CSharp, filePath: testCsproj,
+                        documents: [Doc(t2, common), Doc(t2, modern)], projectReferences: [new ProjectReference(prodId)], metadataReferences: refs)
+                ]));
+
+            var classified = await SolutionClassifier.ClassifyAsync(solution, SurfaceScoreConfig.Default(), dir, CancellationToken.None);
+            var (_, total, _) = await TestMassAnalyzer.AnalyzeAsync(solution, classified, new Dictionary<string, SectionMetrics>(), CancellationToken.None);
+            var collected = await TestMassAnalyzer.CollectFilesAsync(solution, classified, CancellationToken.None);
+
+            Assert.Equal(1, total.Projects);
+            Assert.Equal(3, total.Files);
+            Assert.Equal(3, total.Methods);
+            Assert.Equal(3, collected.Values.Sum(v => v.Count));
         }
         finally
         {
