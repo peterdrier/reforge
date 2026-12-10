@@ -2,6 +2,12 @@
 
 What changed and why. Newest first.
 
+## Unreleased - Close the red-team loopholes (scoringVersion 3)
+
+- **Dependencies and selectors are found wherever they hide.** A dependency counts once per class via constructor, primary-constructor or method parameters, fields, properties or `GetService`, through `Lazy<T>`, `Func<T>`, `IEnumerable<T>`, arrays and `T?`; DbSets via `Set<T>()` on any context expression. Selectors include `bool?`, local copies, request members, type parameters, mode-named strings and delegate tables; a state engine must check the selector against current state.
+- **Write verdicts follow private helpers and interface calls**; mutating instance state is a write, a throw-only void guard a read. `&&`/`||` count everywhere; generated code needs in-file evidence, not a `.g.cs` name, and is skipped on the surface axis too; tuple, options-bag, `params object[]` and one-implementation checks close their spelling variants.
+- **24 of 31 corpus gaps close**; Gate 1 `backgroundJobReturningCount` holds, and eight pairs whose exploit closed record the next one. Reforge 14,813 → 15,040; SampleSolution 7,832 → 8,703.
+
 ## v0.36.0 - Scores need a clean build
 
 - **`snapshot` refuses an unclean build** (exit 2, causes on stderr, no row) like `surface-score`; `health` now does too. A project that failed to load or a listed project missing from the workspace counts as unclean, as compile errors already did, because a history row from an unrestored tree under-counts and looks better than it was. `--allow-degraded` writes the rows with `clean=false`.

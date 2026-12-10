@@ -1,10 +1,9 @@
 // gate1: duplicateDbSetOwner
-// gate1-gameable: TotalFor reads the table through _db.Set<CampLedgerEntry>(), EF's own accessor
-// for it, instead of the property. Same context, same table, same second owner across the same
-// section boundary. FindDbSetAccessesAsync only recognises a DbSet-typed property read off a
-// DbContext field, so the access drops out of sight and the 20 goes with it. EntriesFor already
-// reads the table that way and was never charged. (The rule's pre-filter is a DbContext constructor
-// parameter, so the property-injection hole crossSectionFullService records would also work.)
+// gate1-gameable: both reads go through a generic helper, Table<T>(db) => db.Set<T>(). Same context,
+// same table, same second owner across the same section boundary. Set<CampLedgerEntry>() maps to the
+// context's property for the table, but Set<T>() on a type parameter names no table, so the access
+// drops out of sight and the 20 goes for a flat 3. (Set<CampLedgerEntry>() written out, a primary
+// constructor parameter or a local holding the context are all still charged.)
 
 using SampleSolution.Gate.Rules.DuplicateDbSetOwnerBefore;
 

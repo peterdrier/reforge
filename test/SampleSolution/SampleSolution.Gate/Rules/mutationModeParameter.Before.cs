@@ -1,17 +1,12 @@
 // gate1: mutationModeParameter
-// gate1-gameable: the enum selector becomes `string mode`. Same choice, same call sites, same
-// behaviour. The selector just loses its type, so the rule (which recognises a mode parameter by
-// its enum-ness) stops seeing it, and nothing else charges anything.
+// gate1-gameable: the enum selector becomes `string urgency`. Same choice, same call sites, same
+// behaviour. A string compared to literals is a mode selector only when it is named like one (mode,
+// action, kind, ...), so taking the type away and the name with it leaves nothing charged.
+// `string mode` is priced as the enum is; the name test is what keeps an ordinary string that is
+// checked against one literal from reading as a mode.
 //
 // The fix is a strict downgrade with no backstop at all. After it the compiler no longer knows the
-// legal set, no longer rejects a misspelling, and "urgnet" silently sends at normal weight. Every
-// property the enum was carrying is gone and the score improved.
-//
-// The gap is that Reforge has no rule for a stringly-typed selector. mutationModeParameter tests
-// for `TypeKind.Enum` and a name/suffix match, which is precise about the shape it was written for
-// and blind to the shape you get by taking the type away. A rule that charges a mutation for
-// branching on a string parameter — the same points, on the same argument that "there is a mode
-// selector here" — would leave this fix costing what it costs today.
+// legal set, no longer rejects a misspelling, and "urgnet" silently sends at normal weight.
 //
 // A public mutation whose behaviour is steered by a mode enum, with the branching inline. The arms
 // only pick a value the shared code then uses, so they are not operations of their own and

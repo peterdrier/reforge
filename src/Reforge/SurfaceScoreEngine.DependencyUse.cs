@@ -1,9 +1,10 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Reforge;
 
-// Pass 2 — dependency use: what a class reaches for through its constructor. Charges for the
-// coupling a use creates, whether or not the consumer itself is exported.
+// Pass 2 — dependency use: what a class reaches for, wherever it declares the reach. Charges for
+// the coupling a use creates, whether or not the consumer itself is exported.
 public sealed partial class SurfaceScoreEngine
 {
     /// <summary>
@@ -14,6 +15,10 @@ public sealed partial class SurfaceScoreEngine
     /// would have turned "make it internal" into a way to shed the penalty for free — the same
     /// gaming the effective-accessibility rule exists to close. Same reasoning for
     /// writeCapableInterfaceUsedReadOnly and duplicateDbSetOwner.
+    /// <para>A dependency is charged once per consumer, wherever the class takes it: a constructor
+    /// parameter, a field or property (settable, <c>required</c> or <c>[Inject]</c> included), a
+    /// method parameter, or a <c>GetService</c> lookup in its body. Moving the injection point between
+    /// these changes nothing about the coupling, so none of them is cheaper.</para>
     /// <para>An interface belongs to the section of its only production implementation (see
     /// <see cref="AssemblyStructure.HomeAssemblyOf"/>), wherever it is declared: parking a section's
     /// interface in a shared assembly does not make injecting it cheaper. One the caller's own section
@@ -21,56 +26,175 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     /// <returns>The (consumer section, dependency section) pairs charged, which already price the
     /// project reference between them.</returns>
-    private HashSet<(string From, string To)> ScoreDependencyUse(
+    private async Task<HashSet<(string From, string To)>> ScoreDependencyUseAsync(
         List<ClassifiedType> classified,
         Dictionary<string, ClassifiedType> typesByDisplay,
         ScoreReport report,
-        AssemblyStructure structure)
+        AssemblyStructure structure,
+        Solution solution,
+        CancellationToken ct)
     {
         var priced = new HashSet<(string From, string To)>(SectionPairComparer.Instance);
         foreach (var c in classified)
         {
             if (c.Type.TypeKind != TypeKind.Class) continue;
 
-            foreach (var ctor in c.Type.Constructors)
+            var charged = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var source in await DependencySourcesAsync(c.Type, solution, ct))
             {
-                if (ctor.IsImplicitlyDeclared) continue;
-                foreach (var param in ctor.Parameters)
-                {
-                    var depDisplay = SolutionClassifier.TypeKey(param.Type);
-                    if (!typesByDisplay.TryGetValue(depDisplay, out var dep)) continue;
+                var depDisplay = SolutionClassifier.TypeKey(DependencyType(source.Type));
+                if (!typesByDisplay.TryGetValue(depDisplay, out var dep)) continue;
+                if (!charged.Add(depDisplay)) continue;
 
-                    // An interface the caller's own section declares stays there: it is the caller's extension point.
-                    var depGroup = !string.Equals(dep.Group, c.Group, StringComparison.OrdinalIgnoreCase)
-                        && structure.HomeAssemblyOf(dep.Type) is { } home
-                        && report.SectionByAssembly.TryGetValue(home, out var homeGroup) ? homeGroup : dep.Group;
-                    // Same-group dependencies don't cost anything (or are zero-weighted).
-                    var sameGroup = string.Equals(depGroup, c.Group, StringComparison.OrdinalIgnoreCase);
+                // An interface the caller's own section declares stays there: it is the caller's extension point.
+                var depGroup = !string.Equals(dep.Group, c.Group, StringComparison.OrdinalIgnoreCase)
+                    && structure.HomeAssemblyOf(dep.Type) is { } home
+                    && report.SectionByAssembly.TryGetValue(home, out var homeGroup) ? homeGroup : dep.Group;
+                // Same-group dependencies don't cost anything (or are zero-weighted).
+                var sameGroup = string.Equals(depGroup, c.Group, StringComparison.OrdinalIgnoreCase);
 
-                    string? rule = null;
-                    if (dep.Tags.Contains("repositoryInterface") || dep.Tags.Contains("repositoryImplementation"))
-                        rule = sameGroup ? null : "crossSectionRepository";
-                    else if (dep.Tags.Contains("readServiceInterface"))
-                        rule = sameGroup ? "sameSectionReadService" : "crossSectionReadInterface";
-                    else if (dep.Tags.Contains("fullServiceInterface") || dep.Tags.Contains("applicationService"))
-                        // A concrete class is the widest door: every public member, no seam, and the
-                        // implementation's own section pinned. It costs more than the interface.
-                        rule = sameGroup ? null
-                            : dep.Type.TypeKind == TypeKind.Interface ? "crossSectionFullService" : "crossSectionConcreteService";
+                string? rule = null;
+                if (dep.Tags.Contains("repositoryInterface") || dep.Tags.Contains("repositoryImplementation"))
+                    rule = sameGroup ? null : "crossSectionRepository";
+                else if (dep.Tags.Contains("readServiceInterface"))
+                    rule = sameGroup ? "sameSectionReadService" : "crossSectionReadInterface";
+                else if (dep.Tags.Contains("fullServiceInterface") || dep.Tags.Contains("applicationService"))
+                    // A concrete class is the widest door: every public member, no seam, and the
+                    // implementation's own section pinned. It costs more than the interface.
+                    rule = sameGroup ? null
+                        : dep.Type.TypeKind == TypeKind.Interface ? "crossSectionFullService" : "crossSectionConcreteService";
 
-                    if (rule is null) continue;
-                    var weight = _config.Weight(rule);
-                    if (weight == 0) continue;
+                if (rule is null) continue;
+                var weight = _config.Weight(rule);
+                if (weight == 0) continue;
 
-                    var loc = ctor.Locations.FirstOrDefault(l => l.IsInSource);
-                    var (file, line) = LocateMember(loc, c);
-                    AddEntry(report, c.Group, rule, weight, c.Type, file, line,
-                        $"{c.Type.Name} <- {param.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}");
-                    if (!sameGroup) priced.Add((c.Group, depGroup));
-                }
+                var (file, line) = LocateMember(source.Location, c);
+                var via = source.Via is null ? "" : $" via {source.Via}";
+                AddEntry(report, c.Group, rule, weight, c.Type, file, line,
+                    $"{c.Type.Name} <- {source.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)}{via}");
+                if (!sameGroup) priced.Add((c.Group, depGroup));
             }
         }
         return priced;
+    }
+
+    /// <summary>A type a class takes a dependency through, and where. <c>Via</c> is null for a constructor parameter.</summary>
+    private readonly record struct DependencySource(ITypeSymbol Type, string? Via, Location? Location);
+
+    /// <summary>
+    /// Every type <paramref name="type"/> holds or receives as a collaborator, constructor parameters
+    /// first: constructor parameters (primary constructors included), fields and properties, then
+    /// ordinary method parameters and the type arguments of <c>GetService</c> /
+    /// <c>GetRequiredService</c> calls in its own body. Declared types, not yet unwrapped — see
+    /// <see cref="DependencyType"/>.
+    /// </summary>
+    private static async Task<List<DependencySource>> DependencySourcesAsync(
+        INamedTypeSymbol type, Solution solution, CancellationToken ct)
+    {
+        var sources = InjectedSources(type);
+        foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+            if (method.MethodKind == MethodKind.Ordinary && !method.IsImplicitlyDeclared)
+                foreach (var p in method.Parameters)
+                    sources.Add(new DependencySource(p.Type, $"parameter of {method.Name}", method.Locations.FirstOrDefault(l => l.IsInSource)));
+        sources.AddRange(await ServiceLocatorSourcesAsync(type, solution, ct));
+        return sources;
+    }
+
+    /// <summary>Constructor parameters, then fields and properties: what an instance holds from construction on.</summary>
+    private static List<DependencySource> InjectedSources(INamedTypeSymbol type)
+    {
+        var sources = new List<DependencySource>();
+        foreach (var ctor in type.Constructors)
+        {
+            if (ctor.IsImplicitlyDeclared) continue;
+            var loc = ctor.Locations.FirstOrDefault(l => l.IsInSource);
+            foreach (var p in ctor.Parameters)
+                sources.Add(new DependencySource(p.Type, null, loc));
+        }
+        foreach (var member in type.GetMembers())
+        {
+            if (member.IsImplicitlyDeclared) continue;
+            var loc = member.Locations.FirstOrDefault(l => l.IsInSource);
+            if (member is IFieldSymbol field)
+                sources.Add(new DependencySource(field.Type, $"field {field.Name}", loc));
+            else if (member is IPropertySymbol { IsIndexer: false } property)
+                sources.Add(new DependencySource(property.Type, $"property {property.Name}", loc));
+        }
+        return sources;
+    }
+
+    private static readonly HashSet<string> ServiceLocatorMethods = new(StringComparer.Ordinal) { "GetService", "GetRequiredService" };
+
+    /// <summary>
+    /// <c>GetService(typeof(T))</c>, <c>GetService&lt;T&gt;()</c> and <c>GetRequiredService&lt;T&gt;()</c>
+    /// in the type's own declarations: a lookup in a body is the same dependency as a constructor
+    /// parameter, only undeclared.
+    /// </summary>
+    private static async Task<List<DependencySource>> ServiceLocatorSourcesAsync(
+        INamedTypeSymbol type, Solution solution, CancellationToken ct)
+    {
+        var sources = new List<DependencySource>();
+        foreach (var declRef in type.DeclaringSyntaxReferences)
+        {
+            if (await declRef.GetSyntaxAsync(ct) is not TypeDeclarationSyntax declaration) continue;
+            var lookups = declaration.DescendantNodes()
+                .OfType<InvocationExpressionSyntax>()
+                .Where(inv => ServiceLocatorMethods.Contains(InvokedName(inv.Expression)?.Identifier.Text ?? "")
+                    && inv.Ancestors().OfType<TypeDeclarationSyntax>().First() == declaration)
+                .ToList();
+            if (lookups.Count == 0) continue;
+            if (solution.GetDocument(declaration.SyntaxTree) is not { } doc) continue;
+            if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
+
+            foreach (var inv in lookups)
+            {
+                TypeSyntax? requested = InvokedName(inv.Expression) is GenericNameSyntax { TypeArgumentList.Arguments.Count: 1 } generic
+                    ? generic.TypeArgumentList.Arguments[0]
+                    : inv.ArgumentList.Arguments.FirstOrDefault()?.Expression is TypeOfExpressionSyntax typeOf ? typeOf.Type : null;
+                if (requested is not null && model.GetTypeInfo(requested, ct).Type is { } t)
+                    sources.Add(new DependencySource(t, InvokedName(inv.Expression)!.Identifier.Text, inv.GetLocation()));
+            }
+        }
+        return sources;
+    }
+
+    private static SimpleNameSyntax? InvokedName(ExpressionSyntax expression) => expression switch
+    {
+        MemberAccessExpressionSyntax ma => ma.Name,
+        SimpleNameSyntax name => name,
+        _ => null,
+    };
+
+    /// <summary>
+    /// The collaborator a member or parameter of <paramref name="type"/> stands for: the type itself,
+    /// or what a wrapper defers or multiplies — <c>Lazy&lt;T&gt;</c>, <c>Func&lt;…, T&gt;</c>,
+    /// <c>IEnumerable&lt;T&gt;</c> and its list and collection interfaces, <c>T[]</c>, <c>T?</c>.
+    /// Holding a <c>Lazy&lt;IRepository&gt;</c> is holding the repository.
+    /// </summary>
+    internal static ITypeSymbol DependencyType(ITypeSymbol type)
+    {
+        while (true)
+        {
+            if (type is IArrayTypeSymbol array)
+                type = array.ElementType;
+            else if (type is INamedTypeSymbol { IsGenericType: true } named && IsDependencyWrapper(named.OriginalDefinition))
+                type = named.TypeArguments[^1];
+            else
+                return type.WithNullableAnnotation(NullableAnnotation.None);
+        }
+    }
+
+    private static bool IsDependencyWrapper(INamedTypeSymbol definition)
+    {
+        if (definition.SpecialType is SpecialType.System_Nullable_T
+            or SpecialType.System_Collections_Generic_IEnumerable_T
+            or SpecialType.System_Collections_Generic_IList_T
+            or SpecialType.System_Collections_Generic_ICollection_T
+            or SpecialType.System_Collections_Generic_IReadOnlyList_T
+            or SpecialType.System_Collections_Generic_IReadOnlyCollection_T)
+            return true;
+        return definition.ContainingNamespace?.ToDisplayString() == "System"
+            && (definition is { Name: "Lazy", Arity: 1 } || definition.Name == "Func");
     }
 
     private sealed class SectionPairComparer : IEqualityComparer<(string From, string To)>

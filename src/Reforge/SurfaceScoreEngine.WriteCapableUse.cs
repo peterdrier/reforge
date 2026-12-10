@@ -51,18 +51,14 @@ public sealed partial class SurfaceScoreEngine
         {
             if (c.Type.TypeKind != TypeKind.Class) continue;
 
-            // Find every constructor param whose type is one of our paired full interfaces.
-            // For each such injection, we'll walk the class body looking at how this dep is used.
-            var injectedFulls = new List<(string FullDisplay, IParameterSymbol Param)>();
-            foreach (var ctor in c.Type.Constructors)
+            // Every injected full interface: a constructor parameter, field or property, unwrapped
+            // (Lazy<T>, Func<T>, ...), once per interface. For each, walk the class body for how it is used.
+            var injectedFulls = new List<(string FullDisplay, DependencySource Source)>();
+            foreach (var source in InjectedSources(c.Type))
             {
-                if (ctor.IsImplicitlyDeclared) continue;
-                foreach (var p in ctor.Parameters)
-                {
-                    var d = SolutionClassifier.TypeKey(p.Type);
-                    if (fullByDisplay.Contains(d))
-                        injectedFulls.Add((d, p));
-                }
+                var d = SolutionClassifier.TypeKey(DependencyType(source.Type));
+                if (fullByDisplay.Contains(d) && injectedFulls.All(i => i.FullDisplay != d))
+                    injectedFulls.Add((d, source));
             }
             if (injectedFulls.Count == 0) continue;
 
@@ -98,7 +94,11 @@ public sealed partial class SurfaceScoreEngine
                         // both `_dep.Foo()` and `dep.Foo()` (constructor-only stash).
                         var receiverType = model.GetTypeInfo(ma.Expression).Type;
                         if (receiverType is null) continue;
-                        if (!string.Equals(SolutionClassifier.TypeKey(receiverType), fullDisplay, StringComparison.Ordinal))
+                        if (!string.Equals(SolutionClassifier.TypeKey(receiverType.WithNullableAnnotation(NullableAnnotation.None)), fullDisplay, StringComparison.Ordinal))
+                            continue;
+                        // GetHashCode, ToString, Equals and GetType are every object's, not the
+                        // interface's: a call to one uses neither its reads nor its writes.
+                        if (model.GetSymbolInfo(invocation).Symbol is { ContainingType.SpecialType: SpecialType.System_Object })
                             continue;
 
                         var methodName = ma.Name.Identifier.Text;
@@ -116,14 +116,14 @@ public sealed partial class SurfaceScoreEngine
                 }
             }
 
-            foreach (var (fullDisplay, param) in injectedFulls)
+            foreach (var (fullDisplay, source) in injectedFulls)
             {
                 var (readCalls, fullOnlyCalls) = calls.GetValueOrDefault(fullDisplay);
                 if (fullOnlyCalls != 0 || readCalls == 0) continue;
 
                 var readName = pairs[fullDisplay].Type.Name;
-                var fullName = param.Type.Name;
-                var loc = param.Locations.FirstOrDefault(l => l.IsInSource) ?? c.PrimaryLocation;
+                var fullName = DependencyType(source.Type).Name;
+                var loc = source.Location ?? c.PrimaryLocation;
                 var (file, line) = LocateMember(loc, c);
                 AddEntry(report, c.Group, "writeCapableInterfaceUsedReadOnly", weight, c.Type, file, line,
                     $"{c.Type.Name} <- {fullName} (use {readName} instead; {readCalls} read calls, 0 write calls)");

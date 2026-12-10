@@ -136,7 +136,7 @@ public static class SectionMetricsAnalyzer
         foreach (var reference in c.Type.DeclaringSyntaxReferences)
         {
             var path = reference.SyntaxTree.FilePath;
-            if (GeneratedCode.IsGeneratedFile(path)) continue;
+            if (GeneratedCode.IsGenerated(reference.SyntaxTree)) continue;
             anyDeclaration = true;
 
             if (!string.IsNullOrEmpty(path))
@@ -173,7 +173,7 @@ public static class SectionMetricsAnalyzer
 
             var syntax = MethodSyntax(m, ct);
             if (syntax is null) continue;
-            if (GeneratedCode.IsGeneratedFile(syntax.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(syntax.SyntaxTree)) continue;
             if (syntax.Body is null && syntax.ExpressionBody is null) continue;
 
             methods.Add(new MethodFact(

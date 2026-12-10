@@ -25,17 +25,15 @@ public sealed partial class SurfaceScoreEngine
         if (ownerMap.Count == 0) return;
 
         var alreadyReported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ownedNames = new HashSet<string>(ownerMap.Keys, StringComparer.Ordinal);
 
         foreach (var c in classified)
         {
             if (c.Type.TypeKind != TypeKind.Class) continue;
 
-            // Cheap pre-filter: only classes with a DbContext constructor param touch DbSets.
-            var hasDbContext = c.Type.Constructors.Any(ctor =>
-                ctor.Parameters.Any(p => DbContextAnalyzer.IsDbContextType(p.Type)));
-            if (!hasDbContext) continue;
-
-            var accesses = DbContextAnalyzer.FindDbSetAccessesAsync(c.Type, solution, ct).GetAwaiter().GetResult();
+            // Wherever the class holds the context — field, property, constructor or primary
+            // constructor parameter, local — only an access to an owned table's name can charge.
+            var accesses = DbContextAnalyzer.FindDbSetAccessesAsync(c.Type, solution, ct, ownedNames).GetAwaiter().GetResult();
             var distinct = accesses.Select(a => a.DbSetName).Distinct(StringComparer.OrdinalIgnoreCase);
 
             foreach (var dbSet in distinct)
@@ -93,9 +91,13 @@ public sealed partial class SurfaceScoreEngine
         var weight = _config.Weight("oneImplementationInterface");
         if (weight == 0) return;
 
-        // For every classified interface, count how many classified classes implement it.
+        // For every classified interface, count the classes that implement it: classified ones,
+        // and private nested ones, which are not corpus but implement the interface all the same.
         var interfaces = classified.Where(c => c.Type.TypeKind == TypeKind.Interface).ToList();
-        var classes = classified.Where(c => c.Type.TypeKind == TypeKind.Class).ToList();
+        var classes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var c in classified)
+            foreach (var t in NestedTypesAndSelf(c.Type))
+                if (t.TypeKind == TypeKind.Class) classes.Add(t);
         if (interfaces.Count == 0 || classes.Count == 0) return;
 
         foreach (var iface in interfaces)
@@ -108,10 +110,11 @@ public sealed partial class SurfaceScoreEngine
             if (behaviour.IsUsedExternally(iface.Type)) continue;
 
             int implCount = 0;
-            ClassifiedType? singleImpl = null;
+            INamedTypeSymbol? singleImpl = null;
             foreach (var cls in classes)
             {
-                if (cls.Type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i, iface.Type)))
+                // By definition: a closed IStore<string> implements the generic IStore<T>.
+                if (cls.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, iface.Type.OriginalDefinition)))
                 {
                     implCount++;
                     singleImpl = cls;
@@ -121,8 +124,11 @@ public sealed partial class SurfaceScoreEngine
             if (implCount == 1 && singleImpl is not null)
             {
                 AddEntry(report, iface.Group, "oneImplementationInterface", weight, iface.Type, iface.File, iface.Line,
-                    $"only {singleImpl.Type.Name} implements {iface.Type.Name}");
+                    $"only {singleImpl.Name} implements {iface.Type.Name}");
             }
         }
     }
+
+    private static IEnumerable<INamedTypeSymbol> NestedTypesAndSelf(INamedTypeSymbol type)
+        => type.GetTypeMembers().SelectMany(NestedTypesAndSelf).Prepend(type);
 }

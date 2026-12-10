@@ -97,7 +97,7 @@ internal static class ContentsPricing
     {
         foreach (var r in (m.PartialImplementationPart ?? m).DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGeneratedFile(r.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
             if (r.GetSyntax(ct) is not BaseMethodDeclarationSyntax bm) continue;
             if (bm.Body is { } body) return new List<SyntaxNode> { body };
             if (bm.ExpressionBody is { } arrow) return new List<SyntaxNode> { arrow };
@@ -114,7 +114,7 @@ internal static class ContentsPricing
         var code = new List<SyntaxNode>();
         foreach (var r in member.DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGeneratedFile(r.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
             switch (r.GetSyntax(ct))
             {
                 case PropertyDeclarationSyntax { ExpressionBody: { } arrow }:
@@ -149,7 +149,7 @@ internal static class ContentsPricing
     {
         foreach (var r in f.DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGeneratedFile(r.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
             if (r.GetSyntax(ct) is VariableDeclaratorSyntax { Initializer.Value: { } init } && HoldsDelegate(init))
                 return new List<SyntaxNode> { init };
         }

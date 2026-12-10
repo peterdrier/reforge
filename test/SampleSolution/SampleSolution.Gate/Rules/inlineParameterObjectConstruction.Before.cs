@@ -1,8 +1,8 @@
 // gate1: inlineParameterObjectConstruction
-// gate1-gameable: the construction moves out of the argument list into a local on the line above.
-// Same constructor, same four arguments, same call. The rule matches only an object creation that is
-// itself an argument, so one extracted variable per call site clears its 5. parameterBagInput fires
-// on the input in both variants and is not what this pair measures.
+// gate1-gameable: the construction moves into a private helper the call passes on. Same constructor,
+// same four arguments, same call. The rule follows an argument that is the construction or a local
+// built from one, not a method that returns one, so one extracted method clears its 5 for a flat 3.
+// parameterBagInput fires on the input in both variants and is not what this pair measures.
 
 namespace SampleSolution.Gate.Rules;
 

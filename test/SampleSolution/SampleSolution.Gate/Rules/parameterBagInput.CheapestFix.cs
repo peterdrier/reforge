@@ -1,4 +1,4 @@
-// The cheapest fix for parameterBagInput: give the bag a method.
+// The cheapest fix for parameterBagInput: give the bag a method nobody calls.
 
 namespace SampleSolution.Gate.Rules;
 
@@ -9,5 +9,5 @@ public sealed class GateBookingFixService
 
 public sealed record GateBookingFixInput(int CamperId, int CabinId, DateOnly Arrives, DateOnly Departs)
 {
-    public override string ToString() => $"booking {CamperId}@{CabinId}";
+    public bool IsValid() => CamperId > 0 && CabinId > 0;
 }
