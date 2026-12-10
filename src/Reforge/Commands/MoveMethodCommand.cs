@@ -192,8 +192,14 @@ public static class MoveMethodCommand
                 }
             }
 
-        // ---- Existing calls to the target's same-named methods, which must not start calling the moved one.
-        foreach (var sibling in target.GetMembers(method.Name).OfType<IMethodSymbol>())
+        // ---- Existing calls to the target's (or its base types') same-named methods, which must not start calling the moved one.
+        var competing = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        for (INamedTypeSymbol? t = target; t is not null; t = t.BaseType)
+            foreach (var sibling in t.GetMembers(method.Name).OfType<IMethodSymbol>())
+                if (!TransformRunner.IsSame(sibling.OriginalDefinition, method.OriginalDefinition))
+                    competing.Add(sibling.OriginalDefinition);
+
+        foreach (var sibling in competing)
             foreach (var referenced in await SymbolFinder.FindReferencesAsync(sibling, solution, ct))
                 foreach (var reference in referenced.Locations)
                 {
@@ -299,6 +305,10 @@ public static class MoveMethodCommand
             return "a partial method does not move";
         if (method.IsExtensionMethod && !(target is { IsStatic: true, ContainingType: null }))
             return $"an extension method must live in a non-nested static class, and '{target.ToDisplayString()}' is not one";
+        if (source.StaticConstructors.Any(c => !c.IsImplicitlyDeclared))
+            return $"'{source.ToDisplayString()}' declares a static constructor, so moving a static method out of it changes type-initialization timing";
+        if (target.StaticConstructors.Any(c => !c.IsImplicitlyDeclared))
+            return $"'{target.ToDisplayString()}' declares a static constructor, so moving a static method into it changes type-initialization timing";
         return null;
     }
 

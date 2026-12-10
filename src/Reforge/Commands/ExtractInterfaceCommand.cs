@@ -164,6 +164,12 @@ public static class ExtractInterfaceCommand
         var projectDir = Path.GetDirectoryName(projectFile)! + Path.DirectorySeparatorChar;
         if (!path.StartsWith(projectDir, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             return $"{path} is outside {Path.GetFileName(projectFile)}'s directory, so the project would not compile it.";
+        var relativeFolders = Path.GetRelativePath(Path.GetDirectoryName(projectFile)!, path)
+            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[..^1];
+        if (relativeFolders.Any(f => f.StartsWith('.') || f.Equals("obj", StringComparison.OrdinalIgnoreCase) || f.Equals("bin", StringComparison.OrdinalIgnoreCase)))
+            return $"{path} sits in a folder excluded by the SDK default compile glob.";
+        if (!IncrementalWorkspaceUpdater.UsesDefaultCompileGlob(projectFile))
+            return $"{Path.GetFileName(projectFile)} customises compile items (or is not SDK-style), so a new file at {path} is not guaranteed to be included by MSBuild.";
         return null;
     }
 

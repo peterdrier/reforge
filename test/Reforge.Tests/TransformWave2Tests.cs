@@ -892,6 +892,67 @@ public class TransformWave2Tests
             (await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Src.G", "INope", Ct))).Message);
     }
 
+    [Fact]
+    public async Task ExtractInterface_WhenDefaultCompileItemsDisabled_IsRefused()
+    {
+        const string csproj = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              </PropertyGroup>
+              <ItemGroup>
+                <Compile Include="Svc.cs" />
+              </ItemGroup>
+            </Project>
+            """;
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [("Svc.cs", "namespace App;\npublic class Svc { public int Run() => 1; }\n")], Csproj: csproj));
+
+        var report = await RunAsync(box, s => ExtractInterfaceCommand.PlanAsync(s, "Svc", "ISvc", null, false, null, Ct));
+
+        Assert.Contains("MSBuild", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task MoveMethod_RedirectingInheritedCompetingOverload_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [("Types.cs", """
+                namespace App;
+                public class Base { public static int F(object x) => 1; }
+                public class Target : Base { }
+                public static class Source { public static int F(string x) => 2; }
+                public class Caller { public int Call() => Target.F("x"); }
+                """)]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.F", "Target", Ct));
+
+        Assert.NotNull(report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task MoveMethod_WithExplicitStaticConstructor_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [("Types.cs", """
+                namespace App;
+                public static class Source
+                {
+                    public static int Ready;
+                    static Source() { Ready = 1; }
+                    public static int Ping() => 42;
+                }
+                public static class Target { }
+                """)]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Ping", "Target", Ct));
+
+        Assert.Contains("static constructor", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,
