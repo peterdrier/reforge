@@ -1,0 +1,9 @@
+<Project>
+
+  <!-- Named projects only. test/SampleSolution and test/ScoringCorpus sit below this file and are
+       analysis fixtures: their compiler settings are part of what the tests assert. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Reforge' Or '$(MSBuildProjectName)' == 'Reforge.Tests'">
+    <AnalysisLevel>latest</AnalysisLevel>
+  </PropertyGroup>
+
+</Project>
