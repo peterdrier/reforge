@@ -98,6 +98,7 @@ Handy `surface-score` options:
 - `--explain` adds a one-line description of each rule that fired.
 - `--group <section>` narrows the report. `--list-groups` lists the sections.
 - `--count-tokens` gets exact token counts from Anthropic's `count_tokens` API (`ANTHROPIC_API_KEY`). Without it, tokens are estimated. Counts are cached (`--token-cache`).
+- `--library` scores a package rather than an application: `exportedUnusedExternally` is not charged, since the consumers of a library's public API are outside the solution. `"libraryMode": true` in the config does the same. A baseline scored in the other mode is refused.
 - `reforge.surface-score.json` is an optional config file. Reforge looks for it upward from the solution, or you can pass it with `--config`. It can change rule weights (0 turns a rule off) and classifications.
 - A solution that does not load or compile cleanly is not scored. Reforge exits with code 2. `--allow-degraded` scores it anyway and marks the result as degraded. `snapshot`, `section-shape` and `health` apply the same rule; query commands such as `references` and `callers` still run on a partial load.
 

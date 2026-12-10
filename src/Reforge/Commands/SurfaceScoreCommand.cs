@@ -42,7 +42,7 @@ public static class SurfaceScoreCommand
         };
         var baselineOption = new Option<string?>("--baseline")
         {
-            Description = "Path to a prior `surface-score --format json` output. Compares current surface and implementation-shape scores against it and applies a Pareto gate: a surface drop bought with a complexity rise is reported as a 'traded' verdict (not an improvement) plus a Suspicious Improvements section. Run per-commit (parent commit's JSON as baseline) to catch score-driven consolidation at the moment it happens."
+            Description = "Path to a prior `surface-score --format json` output. Compares current surface and implementation-shape scores against it and applies a two-axis gate: progress is neither axis worse and one better, a split whose new seam costs at most a quarter of the shape it removes, or a coupling fix that adds at most a quarter of the dependency points it removes in new code. Any other surface drop bought with a shape rise is reported as a 'traded' verdict (not an improvement) plus a Suspicious Improvements section. Run per-commit (parent commit's JSON as baseline) to catch score-driven consolidation at the moment it happens."
         };
         var maxBuildDiagnosticsOption = new Option<int>("--max-build-diagnostics")
         {
@@ -66,6 +66,11 @@ public static class SurfaceScoreCommand
         var tokenCacheOption = new Option<string?>("--token-cache")
         {
             Description = "Token cache file, read on every run and shared safely by concurrent runs (default: $REFORGE_TOKEN_CACHE, else <LocalApplicationData>/reforge/token-cache.txt)."
+        };
+
+        var libraryOption = new Option<bool>("--library")
+        {
+            Description = "Score the solution as a library: exportedUnusedExternally is not charged, because a package's consumers are outside the solution and every public method would otherwise pay for having none inside it. Same as `\"libraryMode\": true` in the config. Off by default; a baseline scored in the other mode is refused."
         };
 
         var explainOption = new Option<bool>("--explain")
@@ -92,6 +97,7 @@ public static class SurfaceScoreCommand
             coverageOption,
             countTokensOption,
             tokenCacheOption,
+            libraryOption,
             explainOption,
             helpersOption
         };
@@ -113,6 +119,7 @@ public static class SurfaceScoreCommand
             var format = parseResult.GetValue(formatOption);
             var countTokens = parseResult.GetValue(countTokensOption);
             var tokenCache = parseResult.GetValue(tokenCacheOption);
+            var library = parseResult.GetValue(libraryOption);
             var explain = parseResult.GetValue(explainOption);
             var helpers = parseResult.GetValue(helpersOption);
 
@@ -125,6 +132,7 @@ public static class SurfaceScoreCommand
             {
                 var solutionDir = LocationHelper.GetSolutionDirectory(solution);
                 var config = SurfaceScoreConfig.LoadOrDefault(configPath, solutionDir, out var loadedFrom);
+                config.LibraryMode |= library;
 
                 using var tokens = TokenSession.Open(countTokens, tokenCache, Console.Error);
                 var measurer = tokens.Measurer;
@@ -133,6 +141,9 @@ public static class SurfaceScoreCommand
                 tokens.Save(Console.Error);
                 Console.Error.WriteLine($"tokens: total {report.Tokens?.Total} ({report.Tokens?.Total.Source}) requests={measurer.Requests} cacheHits={measurer.CacheHits} failures={measurer.Failures} model={measurer.Model} cache={tokens.CachePath}");
                 report.ConfigPath = loadedFrom;
+                if (report.LibraryMode)
+                    report.Diagnostics.Add(new ScoreDiagnostic("info", "library-mode",
+                        "Library mode: exportedUnusedExternally is not charged; the public API is taken to have consumers outside the solution."));
 
                 if (coveragePath is not null)
                 {
@@ -173,6 +184,11 @@ public static class SurfaceScoreCommand
                     {
                         Console.Error.WriteLine($"surface-score: {versionMessage}");
                         report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-scoring-version", versionMessage));
+                    }
+                    else if (File.Exists(baselinePath) && SurfaceScoreBaseline.ModeMismatch(baselinePath, report.LibraryMode) is { } modeMessage)
+                    {
+                        Console.Error.WriteLine($"surface-score: {modeMessage}");
+                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-library-mode", modeMessage));
                     }
                     else if (File.Exists(baselinePath))
                     {
