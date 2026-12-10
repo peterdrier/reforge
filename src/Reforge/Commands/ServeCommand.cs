@@ -449,15 +449,13 @@ public static class ServeCommand
             };
             var limitOption = new Option<int?>("--limit")
             {
-                Description = "Maximum number of results to return",
-                Recursive = true
+                Description = "Maximum number of results to return"
             };
 
             var rootCommand = new System.CommandLine.RootCommand("Reforge")
             {
                 solutionOption,
-                formatOption,
-                limitOption
+                formatOption
             };
 
             // The same list the cold path builds from, minus the commands that cannot run in this

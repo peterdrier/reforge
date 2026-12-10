@@ -518,7 +518,7 @@ public class SurfaceScoreTests
         var readOnly = AllEntries(report).Where(e => e.Rule == "writeCapableInterfaceUsedReadOnly").ToList();
 
         // Read-only in both halves: charged once, not once per declaration.
-        Assert.Single(readOnly.Where(e => e.Symbol == "PartialReadOnlyGreetingConsumer"));
+        Assert.Single(readOnly, e => e.Symbol == "PartialReadOnlyGreetingConsumer");
         // Write call in the other half: cancels the rule for the whole class, not just that file.
         Assert.DoesNotContain(readOnly, e => e.Symbol == "SplitWriteGreetingConsumer");
     }
