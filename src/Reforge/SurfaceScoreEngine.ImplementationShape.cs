@@ -75,13 +75,12 @@ public sealed partial class SurfaceScoreEngine
                 if (model is null) continue;
                 var d = ImplementationComplexity.AnalyzeDispatcher(m, syntax, model);
                 if (!mutation && !d.Fires) continue;
-                var dispatchEnumParams = ImplementationComplexity.DispatchEnumParams(m);
                 bool genericVerb = ImplementationComplexity.IsGenericVerb(m.Name);
-                bool stateEngine = ImplementationComplexity.LooksLikeStateEngine(syntax);
+                bool stateEngine = ImplementationComplexity.LooksLikeStateEngine(m, syntax, model);
                 bool structuralFired = false;
-                // [Flags] params are excluded throughout: flagsControlFlow owns that smell, and a
-                // flags argument is a set of independent toggles, not a selector between operations.
-                var modeParams = dispatchEnumParams.Where(p => !ImplementationComplexity.IsFlagsEnum(p.Type)).ToList();
+                // [Flags] enums are excluded: flagsControlFlow owns that smell, and a flags argument
+                // is a set of independent toggles, not a selector between operations.
+                var modeParams = ImplementationComplexity.ModeSelectors(m, syntax, model);
 
                 if (d.Fires && !stateEngine && dispW != 0)
                 {
@@ -99,7 +98,7 @@ public sealed partial class SurfaceScoreEngine
                         + (appSvc ? 10 : 0);        // on an application service: the fold is the app's API
                     int pts = (surcharge + (d.ArmCount - 1) * SurfacePrice(c, m, behaviour)) * dispW
                         + d.InlineArms * countW - d.NestingRelief * complexityW;
-                    var selector = typedSelector ? $" on {EnumParamNames(modeParams)}" : "";
+                    var selector = typedSelector ? $" on {string.Join("/", modeParams)}" : "";
                     var kind = mutation ? "dispatch" : "read dispatch";
                     var detail = $"{m.Name} ({d.ArmCount}-arm {kind}{selector}; each arm is an operation of its own)";
                     AddEntry(report, c.Group, "actionDispatcher", pts, m, file, line, detail);
@@ -117,7 +116,7 @@ public sealed partial class SurfaceScoreEngine
                 {
                     int basePts = 10 + 5 * modeParams.Count + (genericVerb ? 10 : 0);
                     int pts = basePts * mmpW;
-                    var detail = $"{m.Name} ({EnumParamNames(modeParams)} mode/action param)";
+                    var detail = $"{m.Name} ({string.Join("/", modeParams)} mode/action param)";
                     AddEntry(report, c.Group, "mutationModeParameter", pts, m, file, line, detail);
                     PropagateDispatcherToInterfaces(report, c.Type, m, "mutationModeParameter", pts, detail, groupByType);
                 }
@@ -150,9 +149,6 @@ public sealed partial class SurfaceScoreEngine
         return _config.Weight(behaviour.IsWrite(m) ? "exportedWriteMethod" : "exportedReadMethod")
             + (behaviour.IsUsedExternally(m) ? 0 : _config.Weight("exportedUnusedExternally"));
     }
-
-    private static string EnumParamNames(IReadOnlyList<IParameterSymbol> ps)
-        => string.Join("/", ps.Select(p => p.Type.Name).Distinct());
 
     /// <summary>
     /// When a dispatcher/mode smell fires on an implementation method, also attribute it to the
@@ -194,7 +190,7 @@ public sealed partial class SurfaceScoreEngine
         var declarations = new List<Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax>();
         foreach (var r in type.DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGeneratedFile(r.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
             if (r.GetSyntax(ct) is Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax tds)
                 declarations.Add(tds);
         }
@@ -222,7 +218,7 @@ public sealed partial class SurfaceScoreEngine
     {
         foreach (var r in (m.PartialImplementationPart ?? m).DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGeneratedFile(r.SyntaxTree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
             if (r.GetSyntax(ct) is Microsoft.CodeAnalysis.CSharp.Syntax.BaseMethodDeclarationSyntax bm)
                 return bm;
         }

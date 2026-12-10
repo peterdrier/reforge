@@ -128,7 +128,7 @@ public static class TestMassAnalyzer
             if (!SolutionClassifier.IsTestProject(project)) continue;
             if (Attribute(project, solution, sectionByAssembly) is not { } section) continue;
             if (!result.TryGetValue(section, out var files)) result[section] = files = new List<(string, string)>();
-            foreach (var document in HandwrittenDocuments(group))
+            foreach (var document in await HandwrittenDocumentsAsync(group, ct))
                 files.Add((document.FilePath!, (await document.GetTextAsync(ct)).ToString()));
         }
         return result;
@@ -149,7 +149,7 @@ public static class TestMassAnalyzer
     private static async Task<(int Loc, int Files, int Methods)> MeasureAsync(IReadOnlyList<Project> copies, CancellationToken ct)
     {
         int loc = 0, files = 0, methods = 0;
-        foreach (var document in HandwrittenDocuments(copies))
+        foreach (var document in await HandwrittenDocumentsAsync(copies, ct))
         {
             if (ct.IsCancellationRequested) break;
             var text = await document.GetTextAsync(ct);
@@ -165,13 +165,15 @@ public static class TestMassAnalyzer
         return (loc, files, methods);
     }
 
-    private static IEnumerable<Document> HandwrittenDocuments(IReadOnlyList<Project> copies)
+    private static async Task<List<Document>> HandwrittenDocumentsAsync(IReadOnlyList<Project> copies, CancellationToken ct)
     {
         var seen = new HashSet<string>(SolutionWalker.PathComparer);
+        var documents = new List<Document>();
         foreach (var project in copies)
-            foreach (var document in HandwrittenDocuments(project))
+            foreach (var document in await HandwrittenDocumentsAsync(project, ct))
                 if (seen.Add(Path.GetFullPath(document.FilePath!)))
-                    yield return document;
+                    documents.Add(document);
+        return documents;
     }
 
     /// <summary>xUnit, NUnit and MSTest test attributes, by fully qualified name.</summary>
@@ -229,12 +231,18 @@ public static class TestMassAnalyzer
     private static string StripSuffix(string name) =>
         name.EndsWith("Attribute", StringComparison.Ordinal) ? name[..^"Attribute".Length] : name;
 
-    private static IEnumerable<Document> HandwrittenDocuments(Project project) =>
+    private static async Task<List<Document>> HandwrittenDocumentsAsync(Project project, CancellationToken ct)
+    {
         // Build intermediates too. This walks a project's documents rather than its symbols, so it
         // sees what the SDK adds under obj/ (AssemblyInfo, InternalsVisibleTo shims), which is not
         // test code anyone wrote and would otherwise be counted per project.
-        project.Documents.Where(d => d.FilePath is not null
-            && !GeneratedCode.IsGeneratedFile(d.FilePath) && !IsBuildIntermediate(d.FilePath));
+        var documents = new List<Document>();
+        foreach (var d in project.Documents)
+            if (d.FilePath is not null && !IsBuildIntermediate(d.FilePath)
+                && await d.GetSyntaxTreeAsync(ct) is { } tree && !GeneratedCode.IsGenerated(tree))
+                documents.Add(d);
+        return documents;
+    }
 
     private static bool IsBuildIntermediate(string path)
     {

@@ -437,7 +437,7 @@ public sealed class TokenCensus
             foreach (var reference in c.Type.DeclaringSyntaxReferences)
             {
                 var tree = reference.SyntaxTree;
-                if (string.IsNullOrEmpty(tree.FilePath) || GeneratedCode.IsGeneratedFile(tree.FilePath)) continue;
+                if (string.IsNullOrEmpty(tree.FilePath) || GeneratedCode.IsGenerated(tree)) continue;
                 var source = tree.GetText(ct);
                 files.Add((tree.FilePath, source.ToString()));
                 if (reference.GetSyntax(ct) is TypeDeclarationSyntax declaration)

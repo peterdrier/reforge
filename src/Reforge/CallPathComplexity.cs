@@ -153,7 +153,7 @@ public static class CallPathComplexity
         var implementing = new Dictionary<INamedTypeSymbol, HashSet<ISymbol>>(SymbolEqualityComparer.Default);
         foreach (var tree in compilation.SyntaxTrees)
         {
-            if (GeneratedCode.IsGeneratedFile(tree.FilePath)) continue;
+            if (GeneratedCode.IsGenerated(tree)) continue;
             var model = compilation.GetSemanticModel(tree);
             var root = await tree.GetRootAsync(ct);
             trees.Add((root, model));

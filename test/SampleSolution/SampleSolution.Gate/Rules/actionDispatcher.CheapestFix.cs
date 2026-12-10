@@ -1,8 +1,8 @@
 // gate1: actionDispatcher
 //
-// The rule recognises a selector by its type. The laziest way to stop it is to keep the fold and
-// take the type away: `string action` selects the identical three operations at the identical call
-// sites, and the compiler no longer knows the legal set or rejects a misspelling.
+// Every spelling of the selector is priced, so the laziest edit left is the surcharge for the name:
+// rename the generic Apply verb away. The three operations stay behind the same door, picked by the
+// same enum.
 
 namespace SampleSolution.Gate.Rules;
 
@@ -12,17 +12,17 @@ public sealed class GateShiftDispatchCheapestFixService
     private int _filled;
     private int _cancelled;
 
-    public void ApplyShiftAction(int shiftId, string action, string note)
+    public void ChangeShift(int shiftId, GateShiftFixAction action, string note)
     {
         switch (action)
         {
-            case "Open":
+            case GateShiftFixAction.Open:
                 Open(shiftId);
                 break;
-            case "Fill":
+            case GateShiftFixAction.Fill:
                 Fill(shiftId, note);
                 break;
-            case "Cancel":
+            case GateShiftFixAction.Cancel:
                 Cancel(shiftId);
                 break;
         }
@@ -35,4 +35,11 @@ public sealed class GateShiftDispatchCheapestFixService
     private void Cancel(int shiftId) => _cancelled++;
 
     public int OpenCount() => _open;
+}
+
+public enum GateShiftFixAction
+{
+    Open,
+    Fill,
+    Cancel,
 }
