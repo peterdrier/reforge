@@ -66,8 +66,10 @@ public static class RemoveParameterCommand
             return new TransformRefusal($"Cannot remove '{parameterName}': '{name}' is tied to {outside.ToDisplayString()}, which is declared outside this solution.");
 
         foreach (var relatedMethod in related)
-            if (RenameCommand.RazorViewBlocker(solution, relatedMethod, $"remove '{parameterName}' from") is { } viewBlocker)
+            if (TransformRunner.RazorViewBlocker(solution, relatedMethod, $"remove '{parameterName}' from") is { } viewBlocker)
                 return new TransformRefusal(viewBlocker);
+        if (await TransformRunner.DynamicCallBlockerAsync(solution, related, $"remove '{parameterName}' from '{name}'", ct) is { } dynamicBlocker)
+            return new TransformRefusal(dynamicBlocker);
 
         var ordinal = parameter.Ordinal;
         var declarations = new List<(Document Document, TextSpan Span)>();

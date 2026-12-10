@@ -207,7 +207,7 @@ internal static class IncrementalWorkspaceUpdater
         return candidates;
     }
 
-    private static bool UsesDefaultCompileGlob(string projectFile)
+    internal static bool UsesDefaultCompileGlob(string projectFile)
     {
         try
         {

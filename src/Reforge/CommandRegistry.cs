@@ -96,6 +96,10 @@ public static class CommandRegistry
         new("narrow-visibility", RelayEligible: false, Transforms),
         new("prune-project-ref", RelayEligible: false, Transforms),
         new("remove-parameter", RelayEligible: false, Transforms),
+        new("narrow-interface", RelayEligible: false, Transforms),
+        new("extract-interface", RelayEligible: false, Transforms),
+        new("inject", RelayEligible: false, Transforms),
+        new("move-method", RelayEligible: false, Transforms),
 
         // History — builds other commits in worktrees and runs child processes; never relayed
         new("history", RelayEligible: false, Health),
@@ -249,6 +253,10 @@ public static class CommandRegistry
         "narrow-visibility" => NarrowVisibilityCommand.Create(o.Solution, o.Format),
         "prune-project-ref" => PruneProjectRefCommand.Create(o.Solution, o.Format),
         "remove-parameter" => RemoveParameterCommand.Create(o.Solution, o.Format),
+        "narrow-interface" => NarrowInterfaceCommand.Create(o.Solution, o.Format),
+        "extract-interface" => ExtractInterfaceCommand.Create(o.Solution, o.Format),
+        "inject" => InjectCommand.Create(o.Solution, o.Format),
+        "move-method" => MoveMethodCommand.Create(o.Solution, o.Format),
 
         "history" => WithLimit(HistoryCommand.Create(o.Solution, o.Format, o.Limit), o),
 
