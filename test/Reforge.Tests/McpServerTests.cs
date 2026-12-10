@@ -197,11 +197,11 @@ public class McpServerTests
                 Assert.Equal(option.Required, required.Contains(name));
             }
 
-            // The server owns the solution; format defaults to JSON; the root's limit is offered.
+            // The server owns the solution; format defaults to JSON; --limit is offered only by commands that accept it.
             Assert.False(properties.ContainsKey("solution"), spec.Name);
             Assert.Equal("json", (string?)properties["format"]?["default"]);
             Assert.Equal(["compact", "json", "markdown"], properties["format"]!["enum"]!.AsArray().Select(v => (string)v!));
-            Assert.Equal("integer", (string?)properties["limit"]?["type"]);
+            Assert.Equal(command.Options.Any(o => o.Name == "--limit"), properties.ContainsKey("limit"));
         }
     }
 

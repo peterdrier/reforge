@@ -7,7 +7,7 @@ namespace Reforge.Commands;
 
 public static class SnapshotCommand
 {
-    public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
+    public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption)
     {
         var appendOption = new Option<string?>("--append")
         {

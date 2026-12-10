@@ -38,8 +38,8 @@ public class GeneratedPartialScoringTests
         // The other half of the same assertion: skipping the type outright — which is what the
         // primary-file filter did whenever the generated declaration came first — would leave the
         // handwritten complex method uncharged and the section quietly cheaper.
-        var charge = Assert.Single(entries.Where(e =>
-            e.Rule == "methodComplexity" && e.Symbol.Contains("HandwrittenWork", StringComparison.Ordinal)));
+        var charge = Assert.Single(entries, e =>
+            e.Rule == "methodComplexity" && e.Symbol.Contains("HandwrittenWork", StringComparison.Ordinal));
         Assert.EndsWith("GeneratedPartialFixture.cs", charge.File, StringComparison.OrdinalIgnoreCase);
         Assert.True(charge.Points > 0);
     }
@@ -52,8 +52,8 @@ public class GeneratedPartialScoringTests
         // GeneratedPrimaryFixture's generated declaration sorts first, so it is the file
         // SolutionClassifier reports for the type — the ordering under which the old filter
         // discarded the handwritten half along with it.
-        var charge = Assert.Single(entries.Where(e =>
-            e.Rule == "methodComplexity" && e.Symbol.Contains("HandwrittenSecondWork", StringComparison.Ordinal)));
+        var charge = Assert.Single(entries, e =>
+            e.Rule == "methodComplexity" && e.Symbol.Contains("HandwrittenSecondWork", StringComparison.Ordinal));
         Assert.EndsWith("GeneratedPrimaryFixture.Bb.cs", charge.File, StringComparison.OrdinalIgnoreCase);
 
         Assert.DoesNotContain(entries, e => e.Symbol.Contains("GeneratedPrimaryWork", StringComparison.Ordinal));
@@ -66,8 +66,8 @@ public class GeneratedPartialScoringTests
 
         // GetMembers() hands back the defining part, which lives in the generated file. Filtering its
         // declarations without resolving PartialImplementationPart first loses the handwritten body.
-        var charge = Assert.Single(entries.Where(e =>
-            e.Rule == "methodComplexity" && e.Symbol.Contains("PartialWorkDefinedHere", StringComparison.Ordinal)));
+        var charge = Assert.Single(entries, e =>
+            e.Rule == "methodComplexity" && e.Symbol.Contains("PartialWorkDefinedHere", StringComparison.Ordinal));
         Assert.EndsWith("GeneratedPrimaryFixture.Bb.cs", charge.File, StringComparison.OrdinalIgnoreCase);
     }
 

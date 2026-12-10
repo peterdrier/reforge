@@ -22,7 +22,7 @@ public static class SectionShapeCommand
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption, Option<int?> limitOption)
+    public static Command Create(Option<string?> solutionOption, Option<OutputFormat> formatOption)
     {
         var configOption = new Option<string?>("--config")
         {
