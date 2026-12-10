@@ -84,7 +84,7 @@ public sealed class FileDependencyGraph
         // Track (project, tree, model) tuples for pass 2 reference scan.
         var prodTrees = new List<(Project Project, SyntaxTree Tree, SemanticModel Model)>();
 
-        foreach (var project in solution.Projects)
+        foreach (var project in SolutionWalker.DistinctProjects(solution))
         {
             if (ct.IsCancellationRequested) break;
 
@@ -179,12 +179,26 @@ public sealed class FileDependencyGraph
                 };
                 if (target is null) continue;
 
-                if (symbolToFile.TryGetValue(target, out var dstIdx) && dstIdx != srcIdx)
+                if (!symbolToFile.TryGetValue(target, out var dstIdx))
+                    symbolToFile[target] = dstIdx = DeclaringFile(target);
+                if (dstIdx >= 0 && dstIdx != srcIdx)
                 {
                     if (adj[srcIdx].Add(dstIdx))
                         revAdj[dstIdx].Add(srcIdx);
                 }
             }
+        }
+
+        // A symbol pass 1 did not register, found by where it is declared: a multi-targeted project is
+        // one set of files but a compilation per target, and a consumer binds to whichever copy it
+        // references, which need not be the copy registered. -1 when no graph file declares it.
+        int DeclaringFile(ISymbol type)
+        {
+            foreach (var location in type.Locations)
+                if (location.SourceTree?.FilePath is { Length: > 0 } path
+                    && fileIndex.TryGetValue(LocationHelper.NormalizePath(path, solutionDir), out var idx))
+                    return idx;
+            return -1;
         }
 
         int totalProdLoc = 0;

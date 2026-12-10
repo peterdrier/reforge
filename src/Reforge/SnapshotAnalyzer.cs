@@ -107,7 +107,7 @@ public static class SnapshotAnalyzer
         int classLocMax = 0;
         string classLocMaxName = "";
 
-        foreach (var project in solution.Projects)
+        foreach (var project in SolutionWalker.DistinctProjects(solution))
         {
             if (ct.IsCancellationRequested) break;
             if (SolutionClassifier.IsTestProject(project)) continue;

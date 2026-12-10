@@ -12,20 +12,18 @@ public static class WorkspaceHelper
     internal static Solution? HotSolution { get; set; }
 
     /// <summary>
-    /// Workspace load failures (MSBuild could not evaluate or load a project) reported while this
-    /// process last opened a solution cold. Warnings are not counted. 0 in hot mode.
+    /// The message of each failure-kind workspace diagnostic reported while this process last opened a
+    /// solution cold. Empty in hot mode. MSBuildWorkspace reports every MSBuild log item at this kind,
+    /// NuGet and SDK warnings included, so these are candidates: <see cref="BuildInspector"/> decides
+    /// which mean a project did not load.
     /// </summary>
-    public static int LoadFailures => _loadFailures;
-    private static int _loadFailures;
-
-    /// <summary>The message of each load failure counted in <see cref="LoadFailures"/>.</summary>
-    public static IReadOnlyList<string> LoadFailureMessages => _loadFailureMessages;
-    private static List<string> _loadFailureMessages = new();
+    public static IReadOnlyList<string> FailureMessages => _failureMessages;
+    private static List<string> _failureMessages = new();
 
     /// <summary>
     /// The path last opened cold (a .sln, .slnx or .slnf) and the <see cref="Solution.FilePath"/>
     /// it produced. A .slnf opens as its parent .sln, so the opened path is the only record of which
-    /// projects were asked for. The pair also lets a caller tell whether the load failures above
+    /// projects were asked for. The pair also lets a caller tell whether the failure messages above
     /// belong to the solution in hand or to some other open in this process.
     /// </summary>
     internal static (string Requested, string? SolutionFilePath)? LastOpened { get; private set; }
@@ -51,18 +49,14 @@ public static class WorkspaceHelper
 
         var resolved = solutionPath ?? FindSolutionFile();
 
-        _loadFailures = 0;
         var messages = new List<string>();
-        _loadFailureMessages = messages;
+        _failureMessages = messages;
         LastOpened = null;
         var workspace = MSBuildWorkspace.Create();
         workspace.RegisterWorkspaceFailedHandler(e =>
         {
             if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure)
-            {
-                Interlocked.Increment(ref _loadFailures);
                 lock (messages) messages.Add(e.Diagnostic.Message);
-            }
             Console.Error.WriteLine($"workspace: {e.Diagnostic.Message}");
         });
 

@@ -73,7 +73,7 @@ public static class TestMassAnalyzer
         var unattributed = new List<string>();
         int solutionLoc = 0, solutionFiles = 0, solutionProjects = 0, solutionMethods = 0;
 
-        foreach (var project in solution.Projects)
+        foreach (var project in SolutionWalker.DistinctProjects(solution))
         {
             if (ct.IsCancellationRequested) break;
             if (!SolutionClassifier.IsTestProject(project)) continue;
@@ -121,7 +121,7 @@ public static class TestMassAnalyzer
             if (c.Type.ContainingAssembly?.Name is { } assembly) sectionByAssembly[assembly] = c.Group;
 
         var result = new Dictionary<string, List<(string, string)>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var project in solution.Projects)
+        foreach (var project in SolutionWalker.DistinctProjects(solution))
         {
             if (!SolutionClassifier.IsTestProject(project)) continue;
             if (Attribute(project, solution, sectionByAssembly) is not { } section) continue;

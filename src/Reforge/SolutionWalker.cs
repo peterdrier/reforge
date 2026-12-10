@@ -38,7 +38,7 @@ public static class SolutionWalker
     public static async IAsyncEnumerable<SolutionDocument> ProductionDocumentsAsync(
         Solution solution, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        foreach (var project in solution.Projects)
+        foreach (var project in DistinctProjects(solution))
         {
             // Throw, do not `yield break`. Ending the sequence early turns cancellation into a
             // normal end-of-input, and every caller here accumulates findings and then formats
@@ -65,5 +65,42 @@ public static class SolutionWalker
                 yield return new SolutionDocument(project, document, root, model);
             }
         }
+    }
+
+    /// <summary>
+    /// The solution's projects, each project file once. MSBuildWorkspace loads a multi-targeted project
+    /// once per target framework, every copy with the same <see cref="Project.FilePath"/>, so a walk
+    /// over <see cref="Solution.Projects"/> counts its files, LOC and findings once per target. Of the
+    /// copies the one with the most documents is kept, ties to the ordinally first name, at the first
+    /// copy's position. Projects without a file path (ad-hoc) are never merged.
+    /// </summary>
+    public static IReadOnlyList<Project> DistinctProjects(Solution solution)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var position = new Dictionary<string, int>(comparer);
+        var result = new List<Project>();
+        foreach (var project in solution.Projects)
+        {
+            if (project.FilePath is null)
+            {
+                result.Add(project);
+                continue;
+            }
+            var key = Path.GetFullPath(project.FilePath);
+            if (!position.TryGetValue(key, out var i))
+            {
+                position[key] = result.Count;
+                result.Add(project);
+            }
+            else if (Preferred(project, result[i]))
+                result[i] = project;
+        }
+        return result;
+    }
+
+    private static bool Preferred(Project candidate, Project kept)
+    {
+        var byDocuments = candidate.DocumentIds.Count.CompareTo(kept.DocumentIds.Count);
+        return byDocuments != 0 ? byDocuments > 0 : string.CompareOrdinal(candidate.Name, kept.Name) < 0;
     }
 }
