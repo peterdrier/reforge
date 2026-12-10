@@ -106,6 +106,11 @@ public sealed partial class SurfaceScoreEngine
         }
     }
 
+    /// <summary>
+    /// Whether an exported interface in the solution already pays for <paramref name="m"/>. A generated
+    /// interface or member pays nothing (see <see cref="ScoreDurableSurface"/>), so the handwritten
+    /// implementation is the operation's only price.
+    /// </summary>
     private static bool ImplementsExportedInterfaceMember(INamedTypeSymbol type, IMethodSymbol m,
         HashSet<string> analyzedAssemblies)
     {
@@ -113,8 +118,10 @@ public sealed partial class SurfaceScoreEngine
         foreach (var iface in type.AllInterfaces)
         {
             if (!SurfaceVisibility.IsExported(iface) || !IsInAnalyzedSolution(iface, analyzedAssemblies)) continue;
+            if (GeneratedCode.IsGenerated(iface.OriginalDefinition)) continue;
             foreach (var im in iface.GetMembers())
-                if (SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(im), m))
+                if (SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(im), m)
+                    && !GeneratedCode.IsGenerated(im.OriginalDefinition))
                     return true;
         }
         return false;

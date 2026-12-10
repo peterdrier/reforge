@@ -1,4 +1,4 @@
-// The cheapest fix for parameterBagInput: give the bag a method nobody calls.
+// The cheapest fix for parameterBagInput: give the bag a Validate() nobody calls.
 
 namespace SampleSolution.Gate.Rules;
 
@@ -9,5 +9,8 @@ public sealed class GateBookingFixService
 
 public sealed record GateBookingFixInput(int CamperId, int CabinId, DateOnly Arrives, DateOnly Departs)
 {
-    public bool IsValid() => CamperId > 0 && CabinId > 0;
+    public void Validate()
+    {
+        if (CamperId <= 0) throw new ArgumentOutOfRangeException(nameof(CamperId));
+    }
 }
