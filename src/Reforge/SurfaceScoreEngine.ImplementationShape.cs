@@ -112,11 +112,15 @@ public sealed partial class SurfaceScoreEngine
                 // folds distinct operations behind one signature, even when the body is small and
                 // doesn't delegate (so it isn't caught structurally above). State engines are exempt.
                 if (!mutation) continue;
-                if (!structuralFired && !stateEngine && modeParams.Count > 0 && mmpW != 0)
+                // An enum the write branches on selects between behaviours whatever it is named.
+                var modes = modeParams.Union(ImplementationComplexity.BranchedOnEnums(m, syntax), StringComparer.Ordinal).ToList();
+                if (!structuralFired && !stateEngine && modes.Count > 0 && mmpW != 0)
                 {
-                    int basePts = 10 + 5 * modeParams.Count + (genericVerb ? 10 : 0);
+                    // One selector costs what a flag steering the same write does, so trading a
+                    // bool for a three-value enum is not a way out of either charge.
+                    int basePts = 15 + 5 * modes.Count + (genericVerb ? 10 : 0);
                     int pts = basePts * mmpW;
-                    var detail = $"{m.Name} ({string.Join("/", modeParams)} mode/action param)";
+                    var detail = $"{m.Name} ({string.Join("/", modes)} mode/action param)";
                     AddEntry(report, c.Group, "mutationModeParameter", pts, m, file, line, detail);
                     PropagateDispatcherToInterfaces(report, c.Type, m, "mutationModeParameter", pts, detail, groupByType);
                 }
@@ -126,7 +130,10 @@ public sealed partial class SurfaceScoreEngine
                     int flagTests = ImplementationComplexity.FlagsTestCount(m, syntax);
                     if (flagTests > 0)
                     {
-                        int basePts = 8 + 4 * Math.Max(0, flagTests - 2);
+                        // Each flag tested is a bool steering this write under another spelling,
+                        // so it costs what that bool would: packing flags and unpacking them are
+                        // the same design and price the same.
+                        int basePts = _config.BooleanParameterWritePoints * flagTests;
                         AddEntry(report, c.Group, "flagsControlFlow", basePts * flagsW, m, file, line,
                             $"{m.Name} ({flagTests} flag tests)");
                     }
