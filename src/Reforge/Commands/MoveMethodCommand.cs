@@ -90,216 +90,296 @@ public static class MoveMethodCommand
         if (symbol is not IMethodSymbol { MethodKind: MethodKind.Ordinary } method)
             return new TransformRefusal($"'{symbol.ToDisplayString()}' is not an ordinary method.");
         var name = method.ToDisplayString();
-        var source = method.ContainingType;
-        if (Unsupported(method, source, target) is { } unsupported)
+        if (Unsupported(method, method.ContainingType, target) is { } unsupported)
             return new TransformRefusal($"Cannot move '{name}': {unsupported}.");
 
-        var sourceDocument = solution.GetDocument(method.DeclaringSyntaxReferences[0].SyntaxTree);
         var targetReference = TransformRunner.PrimaryDeclaration(target);
-        var targetDocument = solution.GetDocument(targetReference.SyntaxTree);
-        if (sourceDocument is null || targetDocument is null)
+        if (solution.GetDocument(method.DeclaringSyntaxReferences[0].SyntaxTree) is not { } sourceDocument
+            || solution.GetDocument(targetReference.SyntaxTree) is not { } targetDocument)
             return new TransformRefusal($"Cannot move '{name}': it or '{target.ToDisplayString()}' is not in a document of this solution.");
-        var sourceModel = (await sourceDocument.GetSemanticModelAsync(ct))!;
-        var targetModel = (await targetDocument.GetSemanticModelAsync(ct))!;
         var declarationSpan = method.DeclaringSyntaxReferences[0].Span;
-        var declaration = (await sourceDocument.GetSyntaxRootAsync(ct))!.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>().First(d => d.Span == declarationSpan);
+        var move = new Move(solution, method, target, ct)
+        {
+            SourceDocument = sourceDocument,
+            TargetDocument = targetDocument,
+            SourceModel = (await sourceDocument.GetSemanticModelAsync(ct))!,
+            TargetModel = (await targetDocument.GetSemanticModelAsync(ct))!,
+            Declaration = (await sourceDocument.GetSyntaxRootAsync(ct))!.DescendantNodes()
+                .OfType<MethodDeclarationSyntax>().First(d => d.Span == declarationSpan),
+            TargetDeclaration = (TypeDeclarationSyntax)await targetReference.GetSyntaxAsync(ct),
+        };
 
-        if (!method.IsStatic)
-            return new TransformRefusal(InstanceRefusal(name, source, declaration, sourceModel, ct));
-        if (declaration.GetLeadingTrivia().Any(t => t.IsDirective))
-            return new TransformRefusal($"Cannot move '{name}': a preprocessor directive (#region, #if) sits on it; move it by hand.");
-        if (Collision(method, target) is { } collision)
-            return new TransformRefusal($"Cannot move '{name}': {collision}.");
-        if (TransformRunner.RazorViewBlocker(solution, method, "move") is { } viewBlocker)
-            return new TransformRefusal(viewBlocker);
-        if (await TransformRunner.DynamicCallBlockerAsync(solution, [method], $"move '{name}'", ct) is { } dynamicBlocker)
-            return new TransformRefusal(dynamicBlocker);
-        if (sourceDocument.Project.Id != targetDocument.Project.Id
-            && sourceDocument.Project.CompilationOptions?.CheckOverflow != targetDocument.Project.CompilationOptions?.CheckOverflow)
-            return new TransformRefusal(
-                $"Cannot move '{name}': '{sourceDocument.Project.Name}' and '{targetDocument.Project.Name}' have different overflow-checking settings (CheckForOverflowUnderflow).");
+        if ((await move.RefusalAsync() ?? await move.PointReferencesAsync()) is { } refusal)
+            return new TransformRefusal(refusal);
+        await move.MarkCompetingCallsAsync();
+        await move.CarryNamesAsync();
+        var after = await move.RewriteAsync();
+        return await move.ReboundAsync(after) is { } rebound
+            ? new TransformRefusal($"Cannot move '{name}': {rebound}")
+            : new TransformPlan(after);
+    }
 
-        // Names in the moved code are looked up from inside the target's body, where it will sit.
-        var targetPosition = ((TypeDeclarationSyntax)await targetReference.GetSyntaxAsync(ct)).OpenBraceToken.Span.End;
-        var plans = new Dictionary<DocumentId, DocumentPlan>();
-        DocumentPlan Plan(DocumentId id) => plans.TryGetValue(id, out var p) ? p : plans[id] = new DocumentPlan();
+    /// <summary>One move: the method, its target, and the rewrites planned per document.</summary>
+    private sealed class Move(Solution solution, IMethodSymbol method, INamedTypeSymbol target, CancellationToken ct)
+    {
+        public required Document SourceDocument { get; init; }
+        public required Document TargetDocument { get; init; }
+        public required SemanticModel SourceModel { get; init; }
+        public required SemanticModel TargetModel { get; init; }
+        public required MethodDeclarationSyntax Declaration { get; init; }
+        public required TypeDeclarationSyntax TargetDeclaration { get; init; }
 
-        // A file compiled by several projects (target frameworks) is edited in one document; the
-        // runner copies the result to the others.
-        var canonical = new Dictionary<string, DocumentId>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        bool IsCanonical(Document d) => d.FilePath is null || (canonical.TryAdd(d.FilePath, d.Id) || canonical[d.FilePath] == d.Id);
-        _ = IsCanonical(sourceDocument);
-        _ = IsCanonical(targetDocument);
+        private readonly string _name = method.ToDisplayString();
+        private readonly Dictionary<DocumentId, DocumentPlan> _plans = [];
+        private readonly Dictionary<string, DocumentId> _canonical = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private readonly List<Meaning> _meanings = [];
 
-        // ---- Every use of the method: point it at the target.
-        foreach (var referenced in await SymbolFinder.FindReferencesAsync(method, solution, ct))
-            foreach (var reference in referenced.Locations)
+        private DocumentPlan Plan(DocumentId id) => _plans.TryGetValue(id, out var p) ? p : _plans[id] = new DocumentPlan();
+
+        private bool IsCanonical(Document d) => d.FilePath is null || (_canonical.TryAdd(d.FilePath, d.Id) || _canonical[d.FilePath] == d.Id);
+
+        /// <summary>Why the method cannot move as declared; null when nothing stands in the way.</summary>
+        public async Task<string?> RefusalAsync()
+        {
+            if (!method.IsStatic)
+                return InstanceRefusal(_name, method.ContainingType, Declaration, SourceModel, ct);
+            if (Declaration.GetLeadingTrivia().Any(t => t.IsDirective))
+                return $"Cannot move '{_name}': a preprocessor directive (#region, #if) sits on it; move it by hand.";
+            if (Collision(method, target) is { } collision)
+                return $"Cannot move '{_name}': {collision}.";
+            if (TransformRunner.RazorViewBlocker(solution, method, "move") is { } viewBlocker)
+                return viewBlocker;
+            if (await TransformRunner.DynamicCallBlockerAsync(solution, [method], $"move '{_name}'", ct) is { } dynamicBlocker)
+                return dynamicBlocker;
+            var (from, to) = (SourceDocument.Project, TargetDocument.Project);
+            if (from.Id != to.Id && from.CompilationOptions?.CheckOverflow != to.CompilationOptions?.CheckOverflow)
+                return $"Cannot move '{_name}': '{from.Name}' and '{to.Name}' have different overflow-checking settings (CheckForOverflowUnderflow).";
+            return null;
+        }
+
+        /// <summary>Points every use of the method at the target; a refusal when one cannot be.</summary>
+        public async Task<string?> PointReferencesAsync()
+        {
+            // A file compiled by several projects (target frameworks) is edited in one document; the
+            // runner copies the result to the others.
+            _ = IsCanonical(SourceDocument);
+            _ = IsCanonical(TargetDocument);
+            foreach (var referenced in await SymbolFinder.FindReferencesAsync(method, solution, ct))
+                foreach (var reference in referenced.Locations)
+                    if (await PointReferenceAsync(reference) is { } refusal)
+                        return refusal;
+            return null;
+        }
+
+        private async Task<string?> PointReferenceAsync(ReferenceLocation reference)
+        {
+            var document = reference.Document;
+            if (reference.IsImplicit)
+                return $"Cannot move '{_name}': it is used implicitly at {Where(document, reference.Location.SourceSpan.Start, await document.GetTextAsync(ct))}.";
+            if (!IsCanonical(document)) return null;
+
+            var root = (await document.GetSyntaxRootAsync(ct))!;
+            var model = (await document.GetSemanticModelAsync(ct))!;
+            var node = root.FindToken(reference.Location.SourceSpan.Start, findInsideTrivia: true).Parent!;
+            var where = Where(document, node.SpanStart, await document.GetTextAsync(ct));
+            var moved = document.Id == SourceDocument.Id && Declaration.Span.Contains(node.Span);
+            // Inside the moved method the code will be in the target's file, so it is named from there.
+            var (targetName, import) = moved
+                ? TransformRunner.NameAt(TargetModel, TargetDeclaration.OpenBraceToken.Span.End, target)
+                : TransformRunner.NameAt(model, node.SpanStart, target);
+            var plan = Plan(document.Id);
+            var imports = moved ? Plan(TargetDocument.Id).Imports : plan.Imports;
+
+            bool named;
+            if (node.FirstAncestorOrSelf<CrefSyntax>() is { } cref)
+                named = PointCref(plan, cref, node, targetName, moved);
+            else if (node is SimpleNameSyntax simple)
+                named = PointName(plan, simple, model, targetName, where, moved);
+            else
+                return $"Cannot move '{_name}': the reference at {where} is not a name reforge can rewrite.";
+            if (named && import is not null) imports.Add(import);
+            return null;
+        }
+
+        /// <summary>Points a doc <c>cref</c> at the target; whether it now names the target.</summary>
+        private static bool PointCref(DocumentPlan plan, CrefSyntax cref, SyntaxNode node, string targetName, bool moved)
+        {
+            if (cref.FirstAncestorOrSelf<QualifiedCrefSyntax>() is { } qualified)
+                plan.Rewrite(qualified.Container, n => SyntaxFactory.ParseTypeName(targetName).WithTriviaFrom(n));
+            else if (!moved && node.FirstAncestorOrSelf<NameMemberCrefSyntax>() is { } bare)
+                plan.Rewrite(bare, n => SyntaxFactory.QualifiedCref(SyntaxFactory.ParseTypeName(targetName), (MemberCrefSyntax)n.WithoutTrivia()).WithTriviaFrom(n));
+            else
+                return false;
+            return true;
+        }
+
+        /// <summary>Points a call or method group at the target; whether that needs the target's namespace.</summary>
+        private bool PointName(DocumentPlan plan, SimpleNameSyntax simple, SemanticModel model, string targetName, string where, bool moved)
+        {
+            switch (simple.Parent)
             {
-                var document = reference.Document;
-                if (reference.IsImplicit)
-                    return new TransformRefusal($"Cannot move '{name}': it is used implicitly at {Where(document, reference.Location.SourceSpan.Start, await document.GetTextAsync(ct))}.");
-                if (!IsCanonical(document)) continue;
+                case MemberAccessExpressionSyntax access when access.Name == simple
+                    && model.GetSymbolInfo(access.Expression, ct).Symbol is ITypeSymbol:
+                    plan.Rewrite(access.Expression, n => SyntaxFactory.ParseExpression(targetName).WithTriviaFrom(n));
+                    plan.Annotate(simple, CallKind, where);
+                    return true;
+                case MemberAccessExpressionSyntax access when access.Name == simple:
+                case MemberBindingExpressionSyntax:
+                    // An extension method called on its receiver: the call stays; its class's namespace must be in scope.
+                    plan.Annotate(simple, CallKind, where);
+                    return true;
+                default:
+                    if (moved)
+                    {
+                        plan.Annotate(simple, CallKind, where);
+                        return false;
+                    }
+                    plan.Rewrite(simple, n => SyntaxFactory.MemberAccessExpression(SyntaxKind.SimpleMemberAccessExpression,
+                            SyntaxFactory.ParseExpression(targetName),
+                            ((SimpleNameSyntax)n.WithoutTrivia()).WithAdditionalAnnotations(new SyntaxAnnotation(CallKind, where)))
+                        .WithTriviaFrom(n));
+                    return true;
+            }
+        }
 
-                var root = (await document.GetSyntaxRootAsync(ct))!;
-                var model = (await document.GetSemanticModelAsync(ct))!;
-                var node = root.FindToken(reference.Location.SourceSpan.Start, findInsideTrivia: true).Parent!;
-                var where = Where(document, node.SpanStart, await document.GetTextAsync(ct));
-                var moved = document.Id == sourceDocument.Id && declaration.Span.Contains(node.Span);
-                // Inside the moved method the code will be in the target's file, so it is named from there.
-                var (targetName, import) = moved
-                    ? TransformRunner.NameAt(targetModel, targetPosition, target)
-                    : TransformRunner.NameAt(model, node.SpanStart, target);
-                var plan = Plan(document.Id);
-                var imports = moved ? Plan(targetDocument.Id).Imports : plan.Imports;
+        /// <summary>
+        /// Marks existing calls to the target's (or its base types') same-named methods, plus other extension
+        /// methods of the same name when moving an extension method, which must not start calling the moved one.
+        /// </summary>
+        public async Task MarkCompetingCallsAsync()
+        {
+            var competing = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+            for (INamedTypeSymbol? t = target; t is not null; t = t.BaseType)
+                competing.UnionWith(t.GetMembers(method.Name).OfType<IMethodSymbol>().Select(m => m.OriginalDefinition));
+            if (method.IsExtensionMethod)
+                competing.UnionWith((await SymbolFinder.FindSourceDeclarationsAsync(solution, method.Name, ignoreCase: false, SymbolFilter.Member, ct))
+                    .OfType<IMethodSymbol>().Where(m => m.IsExtensionMethod).Select(m => m.OriginalDefinition));
+            competing.RemoveWhere(m => TransformRunner.IsSame(m, method.OriginalDefinition));
 
-                if (node.FirstAncestorOrSelf<CrefSyntax>() is { } cref)
+            foreach (var sibling in competing)
+                foreach (var referenced in await SymbolFinder.FindReferencesAsync(sibling, solution, ct))
+                    foreach (var reference in referenced.Locations)
+                        await MarkCompetingCallAsync(reference);
+        }
+
+        private async Task MarkCompetingCallAsync(ReferenceLocation reference)
+        {
+            var document = reference.Document;
+            if (reference.IsImplicit || !IsCanonical(document)) return;
+            var root = (await document.GetSyntaxRootAsync(ct))!;
+            if (root.FindToken(reference.Location.SourceSpan.Start).Parent is SimpleNameSyntax simple && !Plan(document.Id).Has(simple))
+                Plan(document.Id).Annotate(simple, SiblingKind, Where(document, simple.SpanStart, await document.GetTextAsync(ct)));
+        }
+
+        /// <summary>The moved method's own names: qualifies the source type's statics, imports the rest, remembers each meaning.</summary>
+        public async Task CarryNamesAsync()
+        {
+            var sourcePlan = Plan(SourceDocument.Id);
+            var targetImports = Plan(TargetDocument.Id).Imports;
+            var (sourceName, sourceImport) = TransformRunner.NameAt(TargetModel, TargetDeclaration.OpenBraceToken.Span.End, method.ContainingType);
+            var sourceText = await SourceDocument.GetTextAsync(ct);
+            foreach (var simple in Declaration.DescendantNodes().OfType<SimpleNameSyntax>())
+            {
+                if (sourcePlan.Has(simple) || Bound(SourceModel, simple, ct) is not { } bound) continue;
+
+                var qualified = simple.Parent is MemberAccessExpressionSyntax { Name: var n1 } && n1 == simple
+                    || simple.Parent is QualifiedNameSyntax { Right: var n2 } && n2 == simple
+                    || simple.Parent is MemberBindingExpressionSyntax or AliasQualifiedNameSyntax;
+                var annotation = new SyntaxAnnotation(NameKind, _meanings.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                _meanings.Add(MeaningOf(bound, method) with { Where = Where(SourceDocument, simple.SpanStart, sourceText) });
+
+                if (!qualified && IsSourceMember(bound, method.ContainingType, method))
                 {
-                    if (cref.FirstAncestorOrSelf<QualifiedCrefSyntax>() is { } qualified)
-                        plan.Rewrite(qualified.Container, n => SyntaxFactory.ParseTypeName(targetName).WithTriviaFrom(n));
-                    else if (!moved && node.FirstAncestorOrSelf<NameMemberCrefSyntax>() is { } bare)
-                        plan.Rewrite(bare, n => SyntaxFactory.QualifiedCref(SyntaxFactory.ParseTypeName(targetName), (MemberCrefSyntax)n.WithoutTrivia()).WithTriviaFrom(n));
-                    else continue;
-                    if (import is not null) imports.Add(import);
+                    if (sourceImport is not null) targetImports.Add(sourceImport);
+                    var typeOnly = SyntaxFacts.IsInTypeOnlyContext(simple);
+                    sourcePlan.Rewrite(simple, n => Qualified((SimpleNameSyntax)n, sourceName, typeOnly).WithAdditionalAnnotations(annotation));
                     continue;
                 }
-
-                if (node is not SimpleNameSyntax simple)
-                    return new TransformRefusal($"Cannot move '{name}': the reference at {where} is not a name reforge can rewrite.");
-
-                switch (simple.Parent)
-                {
-                    case MemberAccessExpressionSyntax access when access.Name == simple
-                        && model.GetSymbolInfo(access.Expression, ct).Symbol is ITypeSymbol:
-                        plan.Rewrite(access.Expression, n => SyntaxFactory.ParseExpression(targetName).WithTriviaFrom(n));
-                        plan.Annotate(simple, CallKind, where);
-                        if (import is not null) imports.Add(import);
-                        break;
-                    case MemberAccessExpressionSyntax access when access.Name == simple:
-                    case MemberBindingExpressionSyntax:
-                        // An extension method called on its receiver: the call stays; its class's namespace must be in scope.
-                        plan.Annotate(simple, CallKind, where);
-                        if (import is not null) imports.Add(import);
-                        break;
-                    default:
-                        if (moved)
-                        {
-                            plan.Annotate(simple, CallKind, where);
-                            break;
-                        }
-                        plan.Rewrite(simple, n => SyntaxFactory.MemberAccessExpression(SyntaxKind.SimpleMemberAccessExpression,
-                                SyntaxFactory.ParseExpression(targetName),
-                                ((SimpleNameSyntax)n.WithoutTrivia()).WithAdditionalAnnotations(new SyntaxAnnotation(CallKind, where)))
-                            .WithTriviaFrom(n));
-                        if (import is not null) imports.Add(import);
-                        break;
-                }
+                if (ImportFor(bound, qualified) is { } import) targetImports.Add(import);
+                sourcePlan.Rewrite(simple, n => n.WithAdditionalAnnotations(annotation));
             }
-
-        // ---- Existing calls to the target's (or its base types') same-named methods, plus other
-        // extension methods of the same name when moving an extension method, which must not start calling the moved one.
-        var competing = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-        for (INamedTypeSymbol? t = target; t is not null; t = t.BaseType)
-            foreach (var sibling in t.GetMembers(method.Name).OfType<IMethodSymbol>())
-                if (!TransformRunner.IsSame(sibling.OriginalDefinition, method.OriginalDefinition))
-                    competing.Add(sibling.OriginalDefinition);
-
-        if (method.IsExtensionMethod)
-        {
-            foreach (var found in await SymbolFinder.FindSourceDeclarationsAsync(solution, method.Name, ignoreCase: false, SymbolFilter.Member, ct))
-                if (found is IMethodSymbol { IsExtensionMethod: true } ext
-                    && !TransformRunner.IsSame(ext.OriginalDefinition, method.OriginalDefinition))
-                    competing.Add(ext.OriginalDefinition);
         }
 
-        foreach (var sibling in competing)
-            foreach (var referenced in await SymbolFinder.FindReferencesAsync(sibling, solution, ct))
-                foreach (var reference in referenced.Locations)
-                {
-                    if (reference.IsImplicit || !IsCanonical(reference.Document)) continue;
-                    var root = (await reference.Document.GetSyntaxRootAsync(ct))!;
-                    if (root.FindToken(reference.Location.SourceSpan.Start).Parent is SimpleNameSyntax simple && !Plan(reference.Document.Id).Has(simple))
-                        Plan(reference.Document.Id).Annotate(simple, SiblingKind,
-                            Where(reference.Document, simple.SpanStart, await reference.Document.GetTextAsync(ct)));
-                }
-
-        // ---- The moved method's own names: qualify the source type's statics, import the rest, remember each meaning.
-        var sourcePlan = Plan(sourceDocument.Id);
-        var targetImports = Plan(targetDocument.Id).Imports;
-        var (sourceName, sourceImport) = TransformRunner.NameAt(targetModel, targetPosition, source);
-        var meanings = new List<Meaning>();
-        var sourceText = await sourceDocument.GetTextAsync(ct);
-        foreach (var simple in declaration.DescendantNodes().OfType<SimpleNameSyntax>())
+        /// <summary>Rewrites every planned document, then lifts the method out of its type and into the target.</summary>
+        public async Task<Solution> RewriteAsync()
         {
-            if (sourcePlan.Has(simple)) continue;
-            var info = sourceModel.GetSymbolInfo(simple, ct);
-            if ((info.Symbol ?? (info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null)) is not { } bound) continue;
-
-            var qualifiedAlready = simple.Parent is MemberAccessExpressionSyntax { Name: var n1 } && n1 == simple
-                || simple.Parent is QualifiedNameSyntax { Right: var n2 } && n2 == simple
-                || simple.Parent is MemberBindingExpressionSyntax or AliasQualifiedNameSyntax;
-            var annotation = new SyntaxAnnotation(NameKind, meanings.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            meanings.Add(MeaningOf(bound, method) with { Where = Where(sourceDocument, simple.SpanStart, sourceText) });
-
-            if (!qualifiedAlready && IsSourceMember(bound, source, method))
+            var targetImports = Plan(TargetDocument.Id).Imports;
+            targetImports.RemoveWhere(i => InScope(i, target));
+            foreach (var (id, plan) in _plans)
             {
-                if (sourceImport is not null) targetImports.Add(sourceImport);
-                var typeOnly = SyntaxFacts.IsInTypeOnlyContext(simple);
-                sourcePlan.Rewrite(simple, n => Qualified((SimpleNameSyntax)n, sourceName, typeOnly).WithAdditionalAnnotations(annotation));
-                continue;
+                var globalUsings = await TransformRunner.GlobalUsingsAsync(solution.GetDocument(id)!.Project, ct);
+                plan.Imports.RemoveWhere(globalUsings.Contains);
+            }
+            Plan(SourceDocument.Id).Annotate(Declaration, DeclarationKind);
+            Plan(TargetDocument.Id).Annotate(TargetDeclaration, TargetKind);
+
+            var roots = new Dictionary<DocumentId, CompilationUnitSyntax>();
+            foreach (var (id, plan) in _plans)
+            {
+                var root = (CompilationUnitSyntax)(await solution.GetDocument(id)!.GetSyntaxRootAsync(ct))!;
+                var nodes = root.DescendantNodesAndSelf(descendIntoTrivia: true).Where(plan.Has).ToList();
+                roots[id] = root.ReplaceNodes(nodes, (original, current) => plan.Rewrites[(original.Span, original.RawKind)](current));
             }
 
-            if (!qualifiedAlready && bound is INamedTypeSymbol { ContainingType: null, ContainingNamespace.IsGlobalNamespace: false } type)
-                targetImports.Add(type.ContainingNamespace.ToDisplayString());
-            if (bound is IMethodSymbol { ReducedFrom.ContainingType.ContainingNamespace: { IsGlobalNamespace: false } extensionNamespace })
-                targetImports.Add(extensionNamespace.ToDisplayString());
-            if (bound is IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { ContainingType: null, ContainingNamespace: { IsGlobalNamespace: false } attributeNamespace } })
-                targetImports.Add(attributeNamespace.ToDisplayString());
-            sourcePlan.Rewrite(simple, n => n.WithAdditionalAnnotations(annotation));
+            var eol = SyntaxFactory.EndOfLine(TransformRunner.Eol(roots[TargetDocument.Id].ToFullString()));
+            var movedNode = roots[SourceDocument.Id].GetAnnotatedNodes(DeclarationKind).OfType<MethodDeclarationSyntax>().Single();
+            var sourceIndent = TransformRunner.Indent(Declaration).ToFullString();
+            roots[SourceDocument.Id] = WithoutMember(roots[SourceDocument.Id], movedNode);
+
+            var targetRoot = roots[TargetDocument.Id];
+            var targetNode = targetRoot.GetAnnotatedNodes(TargetKind).OfType<TypeDeclarationSyntax>().Single();
+            targetRoot = targetRoot.ReplaceNode(targetNode, WithMember(targetNode, movedNode, sourceIndent, eol));
+            foreach (var import in targetImports.Order(StringComparer.Ordinal))
+                targetRoot = TransformRunner.WithUsing(targetRoot, import);
+            roots[TargetDocument.Id] = targetRoot;
+
+            var after = solution;
+            foreach (var (id, root) in roots)
+            {
+                var withImports = id == TargetDocument.Id
+                    ? root
+                    : _plans[id].Imports.Order(StringComparer.Ordinal).Aggregate(root, TransformRunner.WithUsing);
+                after = after.WithDocumentSyntaxRoot(id, withImports);
+            }
+            return after;
         }
-        targetImports.RemoveWhere(i => InScope(i, target));
-        foreach (var (id, plan) in plans)
+
+        /// <summary>The first name or call that <paramref name="after"/> binds differently; null when none.</summary>
+        public async Task<string?> ReboundAsync(Solution after)
         {
-            var globalUsings = await TransformRunner.GlobalUsingsAsync(solution.GetDocument(id)!.Project, ct);
-            plan.Imports.RemoveWhere(globalUsings.Contains);
+            var document = after.GetDocument(TargetDocument.Id)!;
+            var root = (await document.GetSyntaxRootAsync(ct))!;
+            var model = (await document.GetSemanticModelAsync(ct))!;
+            var moved = model.GetDeclaredSymbol(root.GetAnnotatedNodes(DeclarationKind).OfType<MethodDeclarationSyntax>().Single(), ct);
+            if (moved is null) return null;
+
+            foreach (var node in root.GetAnnotatedNodes(NameKind))
+            {
+                if (Bound(model, node, ct) is not { } bound) continue;
+                var expected = _meanings[int.Parse(node.GetAnnotations(NameKind).First().Data!, System.Globalization.CultureInfo.InvariantCulture)];
+                var actual = MeaningOf(bound, moved);
+                if (actual.Key != expected.Key)
+                    return $"in its new place '{node}' (from {expected.Where}) would mean {actual.Display} instead of {expected.Display}.";
+            }
+
+            foreach (var id in _plans.Keys)
+                if (await RedirectedCallAsync(after.GetDocument(id)!, moved) is { } redirected)
+                    return redirected;
+            return null;
         }
 
-        sourcePlan.Annotate(declaration, DeclarationKind);
-        Plan(targetDocument.Id).Annotate((await targetReference.GetSyntaxAsync(ct)), TargetKind);
-
-        // ---- Rewrite: every document, then lift the method out of its type and into the target.
-        var after = solution;
-        var roots = new Dictionary<DocumentId, CompilationUnitSyntax>();
-        foreach (var (id, plan) in plans)
+        private async Task<string?> RedirectedCallAsync(Document document, IMethodSymbol moved)
         {
-            var root = (CompilationUnitSyntax)(await solution.GetDocument(id)!.GetSyntaxRootAsync(ct))!;
-            var nodes = root.DescendantNodesAndSelf(descendIntoTrivia: true).Where(plan.Has).ToList();
-            roots[id] = root.ReplaceNodes(nodes, (original, current) => plan.Rewrites[(original.Span, original.RawKind)](current));
+            var root = (await document.GetSyntaxRootAsync(ct))!;
+            var model = (await document.GetSemanticModelAsync(ct))!;
+            foreach (var node in root.GetAnnotatedNodes(CallKind))
+                if (Bound(model, node, ct) is IMethodSymbol bound && !TransformRunner.IsSame((bound.ReducedFrom ?? bound).OriginalDefinition, moved))
+                    return $"the call at {node.GetAnnotations(CallKind).First().Data} would bind to '{bound.ToDisplayString()}' instead of the moved method.";
+            foreach (var node in root.GetAnnotatedNodes(SiblingKind))
+                if (Bound(model, node, ct) is IMethodSymbol bound && TransformRunner.IsSame((bound.ReducedFrom ?? bound).OriginalDefinition, moved))
+                    return $"the existing call at {node.GetAnnotations(SiblingKind).First().Data} would silently redirect to the moved method.";
+            return null;
         }
-
-        var eol = SyntaxFactory.EndOfLine(TransformRunner.Eol(roots[targetDocument.Id].ToFullString()));
-        var movedNode = roots[sourceDocument.Id].GetAnnotatedNodes(DeclarationKind).OfType<MethodDeclarationSyntax>().Single();
-        var sourceIndent = TransformRunner.Indent(declaration).ToFullString();
-        roots[sourceDocument.Id] = WithoutMember(roots[sourceDocument.Id], movedNode);
-
-        var targetRoot = roots[targetDocument.Id];
-        var targetNode = targetRoot.GetAnnotatedNodes(TargetKind).OfType<TypeDeclarationSyntax>().Single();
-        targetRoot = targetRoot.ReplaceNode(targetNode, WithMember(targetNode, movedNode, sourceIndent, eol));
-        foreach (var import in targetImports.Order(StringComparer.Ordinal))
-            targetRoot = TransformRunner.WithUsing(targetRoot, import);
-        roots[targetDocument.Id] = targetRoot;
-
-        foreach (var (id, root) in roots)
-        {
-            var withImports = id == targetDocument.Id
-                ? root
-                : plans[id].Imports.Order(StringComparer.Ordinal).Aggregate(root, TransformRunner.WithUsing);
-            after = after.WithDocumentSyntaxRoot(id, withImports);
-        }
-
-        if (await VerifyAsync(after, targetDocument.Id, plans.Keys, meanings, ct) is { } rebound)
-            return new TransformRefusal($"Cannot move '{name}': {rebound}");
-        return new TransformPlan(after);
     }
 
     // ---------------- Refusals ----------------
@@ -397,42 +477,22 @@ public static class MoveMethodCommand
         _ => new(MethodBehaviourMap.Key(symbol), symbol.ToDisplayString())
     };
 
-    private static async Task<string?> VerifyAsync(Solution after, DocumentId targetDocument, IEnumerable<DocumentId> documents,
-        List<Meaning> meanings, CancellationToken ct)
+    /// <summary>What <paramref name="node"/> binds to: its symbol, else its only candidate.</summary>
+    private static ISymbol? Bound(SemanticModel model, SyntaxNode node, CancellationToken ct) =>
+        model.GetSymbolInfo(node, ct) is var info && info.Symbol is { } s ? s
+            : info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null;
+
+    /// <summary>The namespace the target must import for the moved body to still name <paramref name="bound"/>.</summary>
+    private static string? ImportFor(ISymbol bound, bool qualified) => bound switch
     {
-        var target = after.GetDocument(targetDocument)!;
-        var targetRoot = (await target.GetSyntaxRootAsync(ct))!;
-        var targetModel = (await target.GetSemanticModelAsync(ct))!;
-        var moved = targetModel.GetDeclaredSymbol(targetRoot.GetAnnotatedNodes(DeclarationKind).OfType<MethodDeclarationSyntax>().Single(), ct);
-        if (moved is null) return null;
-
-        foreach (var node in targetRoot.GetAnnotatedNodes(NameKind))
-        {
-            if (Bound(targetModel, node, ct) is not { } bound) continue;
-            var expected = meanings[int.Parse(node.GetAnnotations(NameKind).First().Data!, System.Globalization.CultureInfo.InvariantCulture)];
-            var actual = MeaningOf(bound, moved);
-            if (actual.Key != expected.Key)
-                return $"in its new place '{node}' (from {expected.Where}) would mean {actual.Display} instead of {expected.Display}.";
-        }
-
-        foreach (var id in documents)
-        {
-            var document = after.GetDocument(id)!;
-            var root = (await document.GetSyntaxRootAsync(ct))!;
-            var model = (await document.GetSemanticModelAsync(ct))!;
-            foreach (var node in root.GetAnnotatedNodes(CallKind))
-                if (Bound(model, node, ct) is IMethodSymbol bound && !TransformRunner.IsSame((bound.ReducedFrom ?? bound).OriginalDefinition, moved))
-                    return $"the call at {node.GetAnnotations(CallKind).First().Data} would bind to '{bound.ToDisplayString()}' instead of the moved method.";
-            foreach (var node in root.GetAnnotatedNodes(SiblingKind))
-                if (Bound(model, node, ct) is IMethodSymbol bound && TransformRunner.IsSame((bound.ReducedFrom ?? bound).OriginalDefinition, moved))
-                    return $"the existing call at {node.GetAnnotations(SiblingKind).First().Data} would silently redirect to the moved method.";
-        }
-        return null;
-
-        static ISymbol? Bound(SemanticModel model, SyntaxNode node, CancellationToken ct) =>
-            model.GetSymbolInfo(node, ct) is var info && info.Symbol is { } s ? s
-                : info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null;
-    }
+        INamedTypeSymbol { ContainingType: null, ContainingNamespace.IsGlobalNamespace: false } type when !qualified =>
+            type.ContainingNamespace.ToDisplayString(),
+        IMethodSymbol { ReducedFrom.ContainingType.ContainingNamespace: { IsGlobalNamespace: false } extensionNamespace } =>
+            extensionNamespace.ToDisplayString(),
+        IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { ContainingType: null, ContainingNamespace: { IsGlobalNamespace: false } attributeNamespace } } =>
+            attributeNamespace.ToDisplayString(),
+        _ => null
+    };
 
     // ---------------- Syntax ----------------
 
