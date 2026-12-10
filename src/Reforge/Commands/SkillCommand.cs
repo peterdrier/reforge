@@ -163,7 +163,7 @@ public static class SkillCommand
           //
           // Dependency use (constructor injection across sections):
           //   sameSectionReadService (0), crossSectionReadInterface (6),
-          //   crossSectionFullService (24), crossSectionConcreteService (36),
+          //   crossSectionFullService (28), crossSectionConcreteService (48),
           //   crossSectionRepository (75),
           //   projectReference (5, per other section a project's code names that no
           //     crossSection* rule above already charges),
@@ -176,7 +176,7 @@ public static class SkillCommand
           //
           // Signature shape (per method):
           //   methodParameterOverflow (1, per param beyond 2), booleanParameter (3),
-          //   tupleReturn (4), optionsBag (8), oneImplementationInterface (24)
+          //   tupleReturn (4), optionsBag (8), oneImplementationInterface (12)
           "weights": {
             "crossSectionRepository": 25,
             "duplicateDbSetOwner": 20,
