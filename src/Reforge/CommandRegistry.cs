@@ -237,7 +237,7 @@ public static class CommandRegistry
         "section-shape" => SectionShapeCommand.Create(o.Solution, o.Format),
         "misplaced" => WithLimit(MisplacedCommand.Create(o.Solution, o.Format, o.Limit), o),
 
-        "history" => HistoryCommand.Create(o.Solution, o.Format, o.Limit),
+        "history" => WithLimit(HistoryCommand.Create(o.Solution, o.Format, o.Limit), o),
 
         "skill" => SkillCommand.Create(),
         "install" => InstallCommand.Create(),

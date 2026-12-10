@@ -16,7 +16,7 @@ public class LimitOptionScopingTests
         "references", "callers", "implementations", "members", "dependencies", "injected",
         "inheritors", "call-chain", "usages", "parameters", "dbset-usage", "ownership-violations",
         "service-map", "health", "audit-auth", "audit-cache", "audit-immutable", "audit-ef",
-        "audit-surface", "audit-downstream", "misplaced"
+        "audit-surface", "audit-downstream", "misplaced", "history"
     ];
 
     public static TheoryData<string> HonoringCommands => new(Honoring);
