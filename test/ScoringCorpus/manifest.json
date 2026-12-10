@@ -71,6 +71,11 @@
     { "id": "ExtractInputFactory", "label": "worse", "rationale": "An input object constructed inline in the call moves into a single-use private factory the call passes on; same construction, same call, plus a declaration." },
     { "id": "IsValidOnParameterBag", "label": "worse", "rationale": "A parameter bag gains an IsValid() check over its own values that nobody calls; same four independent values across the same boundary, plus a method." },
     { "id": "HelperIntoPrivateNestedClass", "label": "lateral", "rationale": "A private static helper moves into a private nested static class; private nested types are priced under their container, so the move changes nothing." },
-    { "id": "DtoPropertiesHoistedToBase", "label": "lateral", "rationale": "A DTO's properties move up to an abstract base whose name matches no DTO pattern; inherited properties are still the DTO's published shape." }
+    { "id": "DtoPropertiesHoistedToBase", "label": "lateral", "rationale": "A DTO's properties move up to an abstract base whose name matches no DTO pattern; inherited properties are still the DTO's published shape." },
+    { "id": "RenameServiceInterfaceOutOfPattern", "label": "lateral", "rationale": "A cross-section service interface is renamed so no name pattern classifies it; same members, same consumer, same dependency." },
+    { "id": "RenameRepositoryInterfaceOutOfPattern", "label": "lateral", "gap": "a repository is recognised by name only; renamed out of *Repository its dependency is priced as the service its members make it and its methods as exported ones", "rationale": "A cross-section repository interface and its implementation are renamed to *Store; same members, same consumer, same dependency." },
+    { "id": "SplitBoolFlagWrite", "label": "better", "rationale": "A public write that a bool steers becomes two writes over the shared step; the caller names the operation instead of passing true." },
+    { "id": "BoolFlagToTwoValueEnum", "label": "lateral", "rationale": "The bool that steers a public write becomes a two-value enum; the same choice at the same call sites with the same two outcomes." },
+    { "id": "UncalledValidateOnParameterBag", "label": "worse", "rationale": "A parameter bag gains a Validate() nothing calls; the same four values cross the same boundary and a method was published for it." }
   ]
 }
