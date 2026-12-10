@@ -367,18 +367,6 @@ public static class ImplementationComplexity
 
     // ---------------- Behavioral read vs mutation ----------------
 
-    // Only persistence-COMMIT calls are treated as definitive write signals. Add/Update/Remove
-    // are deliberately excluded: without the semantic model we can't tell DbSet.Add from
-    // List.Add, and query methods routinely build result lists with .Add() — counting those as
-    // writes would strip the read exemption from ordinary queries. SaveChanges / ExecuteUpdate /
-    // ExecuteDelete are unambiguous. Methods that mutate without committing in-body are still
-    // caught by the command-shape heuristic (no data returned, non-query name).
-    private static readonly string[] WriteCallNames =
-    {
-        "SaveChanges", "SaveChangesAsync",
-        "ExecuteUpdate", "ExecuteUpdateAsync", "ExecuteDelete", "ExecuteDeleteAsync"
-    };
-
     private static readonly string[] QueryVerbs =
     {
         "Get", "Find", "Query", "List", "Search", "Read", "Load", "Fetch", "Count", "Exists", "Lookup", "Has"
@@ -408,7 +396,8 @@ public static class ImplementationComplexity
 
     /// <summary>
     /// Whether a body contains a persistence-commit call — the one <b>definitive</b> write signal, as
-    /// opposed to the command-shape heuristic. Exposed separately because not every write-capable
+    /// opposed to the command-shape heuristic, which catches mutations that do not commit in-body.
+    /// Exposed separately because not every write-capable
     /// member is a <c>BaseMethodDeclarationSyntax</c>: a property getter's declaration is an
     /// <c>AccessorDeclarationSyntax</c> or an arrow clause on the property itself, and the shape
     /// heuristic is meaningless for an accessor anyway (a getter returns data by definition).
@@ -419,7 +408,7 @@ public static class ImplementationComplexity
         foreach (var inv in body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
         {
             var name = InvokedName(inv);
-            if (name is not null && WriteCallNames.Contains(name, StringComparer.Ordinal))
+            if (name is not null && WriteVocabulary.IsImplementationComplexityWriteCall(name))
                 return true;
         }
         return false;

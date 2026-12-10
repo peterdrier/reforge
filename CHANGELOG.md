@@ -2,11 +2,11 @@
 
 What changed and why. Newest first.
 
-## Unreleased - Close the red-team loopholes (scoringVersion 3)
+## [Unreleased]
 
-- **Dependencies and selectors are found wherever they hide.** A dependency counts once per class via constructor, primary-constructor or method parameters, fields, properties or `GetService`, through `Lazy<T>`, `Func<T>`, `IEnumerable<T>`, arrays and `T?`; DbSets via `Set<T>()` on any context expression. Selectors include `bool?`, local copies, request members, type parameters, mode-named strings and delegate tables; a state engine must check the selector against current state.
-- **Write verdicts follow private helpers and interface calls**; mutating instance state is a write, a throw-only void guard a read. `&&`/`||` count everywhere; generated code needs in-file evidence, not a `.g.cs` name, and is skipped on the surface axis too; tuple, options-bag, `params object[]` and one-implementation checks close their spelling variants.
-- **24 of 31 corpus gaps close**; Gate 1 `backgroundJobReturningCount` holds, and eight pairs whose exploit closed record the next one. Reforge 14,813 → 15,040; SampleSolution 7,832 → 8,703.
+- **New commands.** `reforge mcp` serves queries and scoring over MCP from a hot workspace. `reforge history` builds a score history on any platform (`--jobs`, `--html`, `--blame`). Eight transforms (`rename`, `narrow-visibility`, `prune-project-ref`, `remove-parameter`, `narrow-interface`, `extract-interface`, `inject`, `move-method`) print a diff and write only with `--apply`, once the result compiles.
+- **Scores change (`scoringVersion` 4), so re-score baselines.** Red-team loopholes are closed (hidden dependencies and selectors, writes behind helpers, casts, DbSet helpers, parameter bags and factories, no-op stubs). Core layers no longer fold as satellites, `test/` directories count as tests, multi-targeted projects count once, and NuGet warnings no longer make a build unclean.
+- **`--limit` is rejected where it was ignored** (it now follows a command that truncates), and the hot server applies file edits incrementally without crashing on a failed reload.
 
 ## v0.36.0 - Scores need a clean build
 

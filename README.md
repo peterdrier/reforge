@@ -71,6 +71,16 @@ commit_date,commit,section,loc_prod,cognitive_avg,exported_write_methods,tokens_
 
 Without `--by-assembly`, `snapshot` writes one row for the whole solution.
 
+`reforge history` does the same on any platform, without PowerShell:
+
+```bash
+reforge history --solution MyApp.slnx --output history.csv --jobs 4 --html trend.html
+```
+
+- `--jobs <n>` builds several commits at once, each in its own worktree.
+- `--html <file>` writes a self-contained trend report.
+- `--blame <base>..<head>` lists the commits that raised the score, and writes no CSV.
+
 ## What the score measures
 
 A **section** is an assembly. Every non-test project is one, except a satellite: a project that only publishes interfaces another project implements counts as part of that project. There is nothing to set up.
@@ -93,7 +103,11 @@ Handy `surface-score` options:
 
 `reforge section-shape` shows the same sections as an architecture report (interfaces, DTO anchors, cross-section use).
 
-## Semantic queries
+## Commands
+
+`reforge <command> --help` describes every option.
+
+### Semantic queries
 
 These lookups use Roslyn, so they find what grep misses (interface dispatch, `nameof()`, attribute arguments). A symbol can be a simple name, a qualified name, or `Type.Member`. If a name matches more than one symbol, Reforge lists the candidates.
 
@@ -109,19 +123,72 @@ These lookups use Roslyn, so they find what grep misses (interface dispatch, `na
 | `injected <type>` | Classes that take a type in their constructor |
 | `usages <type>` | Where a type is used, by kind |
 | `parameters --name X --type Y` | Parameters that match a name, a type, or both |
+
+### Service ownership
+
+| Command | What it finds |
+|---------|---------|
+| `dbset-usage <class>` | DbSets a service reaches through its DbContext |
+| `ownership-violations --owner X --tables Y` | Services that access tables they don't own |
+| `service-map` | Each service's DbSet accesses and injected interfaces |
+
+### Code health
+
+| Command | What it does |
+|---------|---------|
+| `health` | Ranks types by how risky they are to refactor |
+| `snapshot` | One row of code-health metrics (see [Track history](#track-history)) |
+| `cycles` | Files that depend on each other in a loop |
+| `history` | Snapshots past commits into a CSV (see [Track history](#track-history)) |
+
+### Audits and scoring
+
+| Command | What it does |
+|---------|---------|
+| `surface-score` | Scores the solution (see [Score a PR](#score-a-pr)) |
+| `section-shape` | Each section's architecture: interfaces, DTO anchors, cross-section use |
+| `misplaced` | Methods that work mostly on another section's data |
 | `audit-surface <type>` | For each method: caller count and body shape |
 | `audit-downstream <class>` | For each method: the calls it makes, DbSet reads/writes and IO |
-| `misplaced` | Methods that work mostly on another section's data |
-| `cycles` | Files that depend on each other in a loop |
-| `health` | Types ranked by how risky they are to refactor |
+| `audit-auth` | Controller actions missing security attributes |
+| `audit-cache` | `SaveChangesAsync` calls without a cache eviction |
+| `audit-immutable --types X` | Mutations of append-only entities |
+| `audit-ef` | EF Core LINQ patterns that fail at runtime |
 
-There are more: `dbset-usage`, `ownership-violations`, `service-map`, `audit-auth`, `audit-cache`, `audit-immutable`, `audit-ef`. Run `reforge --help` for the full list.
+### Mechanical transforms
 
-Global options: `--format compact|json|markdown`, `--limit <n>`.
+Each transform prints a diff and writes nothing. With `--apply` it writes the files, but only if the edited solution compiles with no error the original lacked. A write that fails part-way is rolled back.
 
-If you run many queries, `reforge serve` keeps the workspace loaded. Later commands hand off to it and take about 200 ms instead of seconds. `reforge stop` shuts it down. It also stops by itself after 5 idle minutes (`--idle-timeout`).
+| Command | What it changes |
+|---------|---------|
+| `rename <symbol> <new-name>` | Renames a symbol and every reference to it |
+| `narrow-visibility <symbol>` | Makes a type or member internal or private |
+| `prune-project-ref` | Removes unused ProjectReferences |
+| `remove-parameter <method> <parameter>` | Removes an unused parameter from the declarations and every call |
+| `narrow-interface <type> <from-interface> --to X` | Retypes a class's dependency to a narrower interface |
+| `extract-interface <type> --name X` | Extracts an interface from a class into a new file |
+| `inject <type> <dependency>` | Adds a constructor-injected field |
+| `move-method <method> --to X` | Moves a static method and rewrites every call |
 
-`reforge install` sets Reforge up as a Claude Code skill. `reforge skill` prints the usage guide.
+### Hot server, MCP and setup
+
+| Command | What it does |
+|---------|---------|
+| `serve` | Keeps the workspace loaded; later commands hand off to it and take about 200 ms instead of seconds. Stops after 5 idle minutes (`--idle-timeout`) |
+| `stop` | Shuts the hot server down |
+| `mcp` | MCP server over stdio. Serves the queries, ownership, health and audit commands as tools from a hot workspace that reloads incrementally as files change. Transforms, `history`, setup and server commands are not served |
+| `install` | Installs Reforge as a Claude Code skill |
+| `skill` | Prints the usage guide |
+| `request` | Logs a feature request |
+
+```bash
+claude mcp add reforge -- reforge mcp --solution /abs/path/Solution.slnx
+```
+
+### Options
+
+- `--solution <path>` and `--format compact|json` work everywhere a solution is read. `markdown` is for `surface-score` and `section-shape`.
+- `--limit <n>` is not global. The semantic query, service ownership and audit commands (including `misplaced`), `health` and `history --blame` accept it. `snapshot`, `cycles`, `surface-score`, `section-shape`, the transforms, and the server and setup commands reject it.
 
 ## Development
 

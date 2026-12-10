@@ -46,16 +46,9 @@
     lets S001's single registry serve both hosts correctly rather than just identically; note
     ServeCommand currently registers `skill`, which can never reach it. Land in the same PR as
     S001 as its regression test — the fix without the ratchet just resets the clock.
-    PARTIAL as of v0.26.0. Relay eligibility is now a registry property, and CommandRegistryTests
-    pins that both hosts build from it, that the four previously-missed commands are served, that
-    `skill` is not, and that an ineligible/unknown/empty command is refused with a non-zero exit —
-    the dispatch decision is tested directly via ServeCommand.RunRequestAsync, no socket involved.
-    STILL OPEN: a live round-trip over TCP against a running `serve`. That needs a server process
-    and a real workspace, and it is the only part that would catch a regression in the socket
-    framing itself rather than in the routing table.
   risk: low
   effort: S
-  status: partial
+  status: done   # #97: live loopback round-trips in HotServerRoundTripTests.cs.
 
 - id: S002
   title: One write vocabulary, three explicitly-scoped consumers
@@ -77,7 +70,7 @@
     sample solution before touching anything.
   risk: high
   effort: M
-  status: open
+  status: done   # #111 and the follow-up PR: WriteVocabulary.cs holds every consumer's write names as named policies.
 
 - id: S011
   title: Make the output layer model all four question shapes
@@ -114,7 +107,7 @@
     first step of every Phase 2 transform (see target.md "the transform seam").
   risk: low
   effort: M
-  status: open
+  status: done   # #100: SymbolResolution + SymbolCommandRunner.
 
 - id: S012
   title: Make shape-C audit rules data — one sweep, four predicates
@@ -130,7 +123,7 @@
     as CLAUDE.md also says.
   risk: low
   effort: M
-  status: open
+  status: done   # #111: AuditRuleRunner + IAuditRule for the four audit commands.
 
 - id: S005
   title: Scope --limit to the shapes that implement it
@@ -150,7 +143,7 @@
     visible behavior change on those four commands, which is why this is not `preserves`.
   risk: low
   effort: S
-  status: open
+  status: done   # #107: WithLimit attaches --limit per command; others reject it.
 
 - id: S006
   title: Fix the file-watcher reload's disposed-closure and async-void faults
@@ -163,7 +156,7 @@
     S004 is about to start exercising. Do it while the tests are being written.
   risk: low
   effort: S
-  status: open
+  status: done   # #97: Channel<string> reload loop + IncrementalWorkspaceUpdater.
 
 - id: S007
   title: Split SurfaceScoreEngine's seven passes into files
@@ -177,7 +170,7 @@
     from S012: shape-C rules are independent predicates, scoring passes share per-pass state.
   risk: low
   effort: M
-  status: open
+  status: done   # Passes live in separate SurfaceScoreEngine.*.cs partials.
 
 - id: S008
   title: Delete unused locals and the unread BuildFullToReadPairs parameter
@@ -196,7 +189,7 @@
     child as best effort. Deleting them is not behavior-preserving; see as-is.md weirdness #7.
   risk: low
   effort: S
-  status: open
+  status: partial   # Unused locals and the CS8604 are gone; BuildFullToReadPairs still takes an unread typesByDisplay.
 
 - id: S009
   title: CI that builds, tests, and runs the dead-code scan
@@ -207,18 +200,9 @@
     the next S008 from accumulating, and nothing would have caught S001. A workflow running
     dotnet build + dotnet test + jb inspectcode with a curated severity gate is what keeps this
     backlog from needing a third pass. Land after S001/S004 so the gate starts green.
-    PARTIAL. .github/workflows/ci.yml builds, tests, and smoke-runs the CLI on every PR and every
-    push to main. The smoke job pins the S001 failure mode at the process level: an undispatchable
-    command must exit non-zero.
-    STILL OPEN: the `jb inspectcode` dead-code scan. Deliberately not included rather than added
-    unverified — as-is.md measured 962 issues at SUGGESTION+, 591 of them one style rule, so the
-    severity threshold has to be curated against a real local run first. A gate that is red or
-    noisy from day one teaches people to ignore CI, which costs more than the scan gains. Add it
-    once someone has run it locally and picked the level. Same for .editorconfig /
-    Directory.Build.props / analyzers, which this item also implies and which are untouched.
   risk: low
   effort: M
-  status: partial
+  status: done   # ci.yml, then #107 (.editorconfig, AnalysisLevel=latest, zero warnings). jb inspectcode not adopted.
 
 - id: S010
   title: Generate the skill doc and README command table from the registry
@@ -232,4 +216,4 @@
     both from the registry's names and descriptions.
   risk: med
   effort: M
-  status: open
+  status: done   # #102 generates the skill command list; README is hand-written, pinned by Readme_ListsEveryRegisteredCommand.

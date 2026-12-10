@@ -1,8 +1,8 @@
 namespace Reforge;
 
 /// <summary>
-/// The method names the audit commands read as EF writes. The groups are shared; each command's
-/// policy is named separately because they differ on purpose — do not merge them.
+/// The method names the audit commands and the scorer read as EF writes. The groups are shared; each
+/// consumer's policy is named separately because they differ on purpose — do not merge them.
 /// </summary>
 internal static class WriteVocabulary
 {
@@ -35,6 +35,13 @@ internal static class WriteVocabulary
     /// </summary>
     public static bool IsAuditDownstreamWriteName(string name) =>
         IsTrackedMutation(name) || IsBulkWrite(name);
+
+    /// <summary>
+    /// <c>ImplementationComplexity</c>: only calls that commit. Add/Update/Remove are left out
+    /// because it matches names alone, and <c>List.Add</c> in a query is not a write.
+    /// </summary>
+    public static bool IsImplementationComplexityWriteCall(string name) =>
+        IsSaveChanges(name) || IsBulkWrite(name);
 
     /// <summary>
     /// <c>audit-immutable</c>: DbSet calls that change an existing row one entity at a time. Inserts

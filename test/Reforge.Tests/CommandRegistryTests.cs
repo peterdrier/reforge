@@ -105,6 +105,23 @@ public class CommandRegistryTests
         }
     }
 
+    /// <summary>The README's command tables are hand-written; every command needs a row in one.</summary>
+    [Fact]
+    public void Readme_ListsEveryRegisteredCommand()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Reforge.slnx")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+        var readme = File.ReadAllText(Path.Combine(dir.FullName, "README.md"));
+
+        var missing = CommandRegistry.Specs
+            .Where(s => !Regex.IsMatch(readme, $@"^\| `{Regex.Escape(s.Name)}[ `]", RegexOptions.Multiline))
+            .Select(s => s.Name);
+
+        Assert.Empty(missing);
+    }
+
     [Fact]
     public void SkillDoc_UsageLines_ComeFromTheCommandDefinitions()
     {
