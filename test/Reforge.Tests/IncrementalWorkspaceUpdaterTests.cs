@@ -249,6 +249,23 @@ public sealed class IncrementalWorkspaceUpdaterTests : IDisposable
         Assert.Null(result.Solution);
     }
 
+    /// <summary>Another project may link files from this folder via a custom Compile glob.</summary>
+    [Fact]
+    public async Task NewFile_WhenSiblingProjectLinksSources_NeedsAFullReload()
+    {
+        Write("A/Existing.cs", "class Existing { }");
+        Write("B/B.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <Compile Include=\"../A/**/*.cs\" />\n  </ItemGroup>\n</Project>\n");
+        Write("B/Own.cs", "class Own { }");
+        var solution = Open(
+            ("A", "A/A.csproj", ["A/Existing.cs"]),
+            ("B", "B/B.csproj", ["B/Own.cs", "A/Existing.cs"]));
+
+        Write("A/New.cs", "class New { }");
+        var result = await Apply(solution, "A/New.cs");
+
+        Assert.Null(result.Solution);
+    }
+
     /// <summary>The SDK excludes dot-folders inside a project from its default glob.</summary>
     [Fact]
     public async Task NewFile_InAHiddenFolder_NeedsAFullReload()

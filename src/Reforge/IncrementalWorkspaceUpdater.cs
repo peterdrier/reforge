@@ -188,7 +188,23 @@ internal static class IncrementalWorkspaceUpdater
         if (folders.Any(f => f.StartsWith('.')))
             return null;
 
-        return UsesDefaultCompileGlob(projectFile) ? candidates : null;
+        if (!UsesDefaultCompileGlob(projectFile))
+            return null;
+
+        // Another project may link files outside its own directory (e.g. `<Compile Include="../A/**/*.cs" />`
+        // or a shared `<Import>`). Fall back to MSBuild unless every other C# project also relies purely
+        // on the SDK default glob.
+        foreach (var otherProjectFile in solution.Projects
+                     .Where(p => p.Language == LanguageNames.CSharp && p.FilePath is not null)
+                     .Select(p => p.FilePath!)
+                     .Distinct(PathComparer))
+        {
+            if (PathComparer.Equals(otherProjectFile, projectFile)) continue;
+            if (!UsesDefaultCompileGlob(otherProjectFile))
+                return null;
+        }
+
+        return candidates;
     }
 
     private static bool UsesDefaultCompileGlob(string projectFile)
