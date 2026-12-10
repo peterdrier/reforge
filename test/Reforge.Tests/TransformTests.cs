@@ -861,6 +861,67 @@ public class TransformTests
         Assert.Empty(report.Edits);
     }
 
+    [Fact]
+    public async Task RemoveParameter_OverloadHijack_IsRefused()
+    {
+        const string code = """
+            namespace App;
+            public class Service
+            {
+                public int M(int unused, object value) => 1;
+                public int M(string value) => 2;
+                public int Call() => M(0, "x");
+            }
+            """;
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Service.cs", code)]));
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Service.M", "unused", Ct));
+
+        Assert.Contains("silently bind", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task Prune_TransitivePackageReference_IsRefused()
+    {
+        const string modelsCsproj = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+              </ItemGroup>
+            </Project>
+            """;
+        using var box = await Sandbox.CreateAsync(
+            new SandboxProject("Models", [("Card.cs", "namespace Models;\npublic class Card { }\n")], Csproj: modelsCsproj),
+            new SandboxProject("Consumer", [("App.cs", "namespace Consumer;\npublic class App { public int One() => 1; }\n")], References: ["Models"]));
+
+        var report = await RunAsync(box, s => PruneProjectRefCommand.PlanAsync(s, projectName: null, Ct));
+
+        Assert.Contains("PackageReference", report.Message);
+        Assert.Contains("Newtonsoft.Json", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task Prune_PrivateAssetsAllPackageReference_IsStillAllowed()
+    {
+        const string modelsCsproj = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <PackageReference Include="StyleCop.Analyzers" Version="1.2.0" PrivateAssets="all" />
+              </ItemGroup>
+            </Project>
+            """;
+        using var box = await Sandbox.CreateAsync(
+            new SandboxProject("Models", [("Card.cs", "namespace Models;\npublic class Card { }\n")], Csproj: modelsCsproj),
+            new SandboxProject("Consumer", [("App.cs", "namespace Consumer;\npublic class App { public int One() => 1; }\n")], References: ["Models"]));
+
+        var report = await RunAsync(box, s => PruneProjectRefCommand.PlanAsync(s, projectName: null, Ct));
+
+        Assert.Null(report.Message);
+        Assert.Single(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

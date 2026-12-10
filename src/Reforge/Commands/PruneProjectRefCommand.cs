@@ -169,13 +169,37 @@ public static class PruneProjectRefCommand
         var after = declared.ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value, PathComparer), PathComparer);
         foreach (var (from, to) in pruned) after[from].Remove(to);
 
+        // Parse transitive PackageReferences per csproj so we don't prune a project reference that
+        // is a consumer's only path to a NuGet package (Roslyn keeps resolved MetadataReferences in
+        // memory even after RemoveProjectReference, so the in-memory compile would falsely pass).
+        var packagesByProject = new Dictionary<string, HashSet<string>>(PathComparer);
+        foreach (var path in declared.Keys)
+            packagesByProject[path] = TransitivePackageReferences(path);
+
         var result = solution;
         foreach (var project in solution.Projects.Where(p => p.FilePath is not null))
         {
             var path = Path.GetFullPath(project.FilePath!);
-            var lost = Reach(declared, path);
-            lost.ExceptWith(Reach(after, path));
+            var beforeReach = Reach(declared, path);
+            var afterReach = Reach(after, path);
+            var lost = new HashSet<string>(beforeReach, PathComparer);
+            lost.ExceptWith(afterReach);
             if (lost.Count == 0) continue;
+
+            var remainingPackages = new HashSet<string>(packagesByProject.GetValueOrDefault(path) ?? [], StringComparer.OrdinalIgnoreCase);
+            foreach (var keptPath in afterReach)
+                if (packagesByProject.TryGetValue(keptPath, out var keptPkgs))
+                    remainingPackages.UnionWith(keptPkgs);
+
+            var lostPackages = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var lostPath in lost)
+                if (packagesByProject.TryGetValue(lostPath, out var pkgs))
+                    foreach (var pkg in pkgs)
+                        if (!remainingPackages.Contains(pkg))
+                            lostPackages.Add(pkg);
+
+            if (lostPackages.Count > 0)
+                return (solution, $"Cannot prune reference(s): {project.Name} would lose transitive PackageReference(s) ({string.Join(", ", lostPackages)}) supplied through pruned project reference(s). Add direct PackageReference(s) if needed.");
 
             var razorNames = SurfaceScoreEngine.RazorNames(project);
             Compilation? compilation = razorNames.Count > 0 ? await project.GetCompilationAsync(ct) : null;
@@ -198,6 +222,35 @@ public static class PruneProjectRefCommand
             }
         }
         return (result, null);
+    }
+
+    /// <summary>
+    /// Package IDs declared via <c>&lt;PackageReference Include="..."/&gt;</c> in <paramref name="csprojPath"/>
+    /// that flow transitively to referencing projects (excludes <c>PrivateAssets="all"</c> / <c>compile</c>).
+    /// </summary>
+    private static HashSet<string> TransitivePackageReferences(string csprojPath)
+    {
+        var packages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(csprojPath)) return packages;
+        XDocument doc;
+        try { doc = XDocument.Load(csprojPath); }
+        catch { return packages; }
+
+        foreach (var element in doc.Descendants().Where(e => e.Name.LocalName == "PackageReference"))
+        {
+            var privateAssets = Setting(element, "PrivateAssets");
+            if (privateAssets is not null)
+            {
+                var tokens = privateAssets.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Any(t => t.Equals("all", StringComparison.OrdinalIgnoreCase) || t.Equals("compile", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+            }
+            var include = element.Attribute("Include")?.Value;
+            if (string.IsNullOrWhiteSpace(include)) continue;
+            foreach (var id in include.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                packages.Add(id);
+        }
+        return packages;
     }
 
     private static HashSet<string> Reach(Dictionary<string, HashSet<string>> graph, string from)

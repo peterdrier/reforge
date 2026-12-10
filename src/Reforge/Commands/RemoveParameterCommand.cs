@@ -89,8 +89,11 @@ public static class RemoveParameterCommand
 
         // Nodes are found again by span in one root per document: a recoverable tree can hand out
         // a fresh root, so nodes from separate lookups are not the same instances.
+        var targetAnnotation = new SyntaxAnnotation("reforge-remove-param-target");
+        var callAnnotation = new SyntaxAnnotation("reforge-remove-param-call");
         var after = solution;
-        foreach (var documentId in declarations.Select(d => d.Document.Id).Concat(calls.Select(c => c.Document)).Distinct())
+        var touchedDocs = declarations.Select(d => d.Document.Id).Concat(calls.Select(c => c.Document)).Distinct().ToList();
+        foreach (var documentId in touchedDocs)
         {
             var declared = declarations.Where(d => d.Document.Id == documentId).Select(d => d.Span).ToHashSet();
             var removals = calls.Where(c => c.Document == documentId).ToDictionary(c => c.Arguments, c => c.Remove);
@@ -103,12 +106,70 @@ public static class RemoveParameterCommand
             });
             after = after.WithDocumentSyntaxRoot(documentId, root.ReplaceNodes(nodes, (original, current) => current switch
             {
-                BaseMethodDeclarationSyntax declaration => WithoutParameter(declaration, ordinal),
-                ArgumentListSyntax arguments => arguments.WithArguments(Without(arguments.Arguments, removals[original.Span])),
+                BaseMethodDeclarationSyntax declaration => WithoutParameter(declaration, ordinal).WithAdditionalAnnotations(targetAnnotation),
+                ArgumentListSyntax arguments => arguments.WithArguments(Without(arguments.Arguments, removals[original.Span])).WithAdditionalAnnotations(callAnnotation),
                 _ => current
             }));
         }
+
+        if (calls.Count > 0)
+        {
+            var rebound = await VerifyCallBindingsAsync(after, declarations.Select(d => d.Document.Id).Distinct(),
+                calls.Select(c => c.Document).Distinct(), targetAnnotation, callAnnotation, ct);
+            if (rebound is not null)
+                return new TransformRefusal($"Cannot remove '{parameterName}': {rebound}");
+        }
+
         return new TransformPlan(after);
+    }
+
+    /// <summary>
+    /// Rebinds every rewritten call in <paramref name="after"/> and verifies it still targets one of
+    /// the transformed declarations rather than silently resolving to a different overload.
+    /// </summary>
+    private static async Task<string?> VerifyCallBindingsAsync(
+        Solution after,
+        IEnumerable<DocumentId> declarationDocs,
+        IEnumerable<DocumentId> callDocs,
+        SyntaxAnnotation targetAnnotation,
+        SyntaxAnnotation callAnnotation,
+        CancellationToken ct)
+    {
+        var expectedTargets = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+        foreach (var docId in declarationDocs)
+        {
+            var doc = after.GetDocument(docId);
+            if (doc is null) continue;
+            var root = await doc.GetSyntaxRootAsync(ct);
+            var model = await doc.GetSemanticModelAsync(ct);
+            if (root is null || model is null) continue;
+            foreach (var decl in root.GetAnnotatedNodes(targetAnnotation).OfType<BaseMethodDeclarationSyntax>())
+                if (model.GetDeclaredSymbol(decl, ct) is IMethodSymbol m)
+                    expectedTargets.Add(m.OriginalDefinition);
+        }
+
+        if (expectedTargets.Count == 0) return null;
+
+        foreach (var docId in callDocs)
+        {
+            var doc = after.GetDocument(docId);
+            if (doc is null) continue;
+            var root = await doc.GetSyntaxRootAsync(ct);
+            var model = await doc.GetSemanticModelAsync(ct);
+            if (root is null || model is null) continue;
+            foreach (var argList in root.GetAnnotatedNodes(callAnnotation).OfType<ArgumentListSyntax>())
+            {
+                if (argList.Parent is not InvocationExpressionSyntax invocation) continue;
+                var bound = model.GetSymbolInfo(invocation, ct).Symbol as IMethodSymbol;
+                if (bound is not null && !expectedTargets.Contains((bound.ReducedFrom ?? bound).OriginalDefinition))
+                {
+                    var where = $"{Path.GetFileName(doc.FilePath)}:{invocation.GetLocation().GetLineSpan().StartLinePosition.Line + 1}";
+                    return $"rewritten call at {where} would silently bind to '{bound.ToDisplayString()}' instead of the transformed method.";
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
