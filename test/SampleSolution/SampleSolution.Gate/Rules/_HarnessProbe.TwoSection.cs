@@ -4,10 +4,7 @@
 //
 // Its companion, _HarnessProbe.TwoSection.Camp.cs, is compiled as SampleSolution.Camp when this
 // file is scored in isolation, which puts the two types in different sections and lets a
-// cross-section rule fire. Inside the full sample solution both files are just Gate, so the probe
-// must not declare anything that changes what Gate is: a *Repository would make the section
-// repo-backed and turn the missing* rules on for every Gate 1 fixture's neighbourhood. Hence a
-// service interface, and crossSectionFullService rather than crossSectionRepository.
+// cross-section rule fire. Inside the full sample solution both files are just Gate.
 
 namespace SampleSolution.Gate.Rules;
 

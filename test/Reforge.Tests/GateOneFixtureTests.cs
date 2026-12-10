@@ -92,37 +92,7 @@ public class GateOneFixtureTests
     /// red. Each entry below is a rule whose behaviour is currently unverified in both directions,
     /// not just ungated.</para>
     /// </summary>
-    private static readonly IReadOnlySet<string> NotYetCovered = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    {
-        "repositoryInterfaceMethod",
-        "repositoryImplementationMethod",
-        "newRepositoryInterface",
-        "newRepositoryImplementation",
-        "controllerAction",
-        "backgroundJob",
-        "duplicateDbSetOwner",
-        "publicInputWithHiddenState",
-        "parameterBagInput",
-        "inlineParameterObjectConstruction",
-        "writeCapableInterfaceUsedReadOnly",
-        "oneImplementationInterface",
-
-        // Cross-section rules: they only fire when the consumer and the dependency are in
-        // different sections, and sections come from assembly names. A one-project variant has one
-        // section by construction, so these were unfixturable in a way that no amount of fixture
-        // writing would have fixed — a defect in the harness wearing a backlog entry's clothes.
-        // A variant can now declare satellite sections (see IsolatedVariantScorer.SatellitesOf and
-        // IsolatedVariantScorerTests), so what is left here is the writing.
-        //
-        // crossSectionReadInterface and crossSectionFullService have pairs now. The one below does
-        // not:
-        //
-        // crossSectionRepository needs a *Repository in the satellite, and inside the FULL sample
-        // solution every satellite file compiles into SampleSolution.Gate, which would make Gate
-        // repo-backed for every other Gate 1 fixture's neighbourhood. That is why the harness's own
-        // probe uses a service. Fixturing it needs the satellite to be excluded from the
-        // full-solution build first, which is a harness change.
-    };
+    private static readonly IReadOnlySet<string> NotYetCovered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     // ---------------- The gate ----------------
 
