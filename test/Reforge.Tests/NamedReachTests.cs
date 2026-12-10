@@ -212,6 +212,8 @@ public class NamedReachTests
         {
             File.WriteAllText(path, """{ "total": 10, "surfaceTotal": 10, "implementationShapeTotal": 0 }""");
             Assert.Contains("rescore the baseline commit", SurfaceScoreBaseline.VersionMismatch(path));
+            File.WriteAllText(path, $$"""{ "scoringVersion": {{SurfaceScoreBaseline.ScoringVersion - 1}}, "total": 10 }""");
+            Assert.Contains("rescore the baseline commit", SurfaceScoreBaseline.VersionMismatch(path));
             File.WriteAllText(path, $$"""{ "scoringVersion": {{SurfaceScoreBaseline.ScoringVersion}}, "total": 10 }""");
             Assert.Null(SurfaceScoreBaseline.VersionMismatch(path));
         }

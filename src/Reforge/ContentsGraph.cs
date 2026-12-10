@@ -114,7 +114,7 @@ internal sealed class ContentsGraph
             if (compilation is null) continue;
             foreach (var tree in compilation.SyntaxTrees)
             {
-                if (GeneratedCode.IsGeneratedFile(tree.FilePath)) continue;
+                if (GeneratedCode.IsGenerated(tree)) continue;
                 var model = compilation.GetSemanticModel(tree);
                 foreach (var node in (await tree.GetRootAsync(ct)).DescendantNodes())
                 {
@@ -240,7 +240,7 @@ internal sealed class ContentsGraph
     }
 
     /// <summary>
-    /// A call whose value is thrown away (a bare statement or <c>_ = ...</c>) to a method that only
+    /// A call whose value is thrown away (a bare statement, <c>_ = ...</c>, or a local nothing reads) to a method that only
     /// computes that value. It does nothing, so it reaches nothing: without this, one dead call buys
     /// a helper the reuse waiver. A discarded call is kept when the method is a write, returns its
     /// own receiver (fluent), or has a statement, assignment or increment that could act on
@@ -255,7 +255,14 @@ internal sealed class ContentsGraph
         {
             ExpressionStatementSyntax => true,
             AssignmentExpressionSyntax { Left: var left } a when a.Right == inv
-                => model.GetSymbolInfo(left, ct).Symbol is IDiscardSymbol,
+                => model.GetSymbolInfo(left, ct).Symbol switch
+                {
+                    IDiscardSymbol => true,
+                    ILocalSymbol local => IsNeverRead(local, a, model),
+                    _ => false
+                },
+            EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax declarator }
+                => model.GetDeclaredSymbol(declarator, ct) is ILocalSymbol local && IsNeverRead(local, declarator, model),
             _ => false
         };
         if (!discarded) return false;
@@ -266,6 +273,15 @@ internal sealed class ContentsGraph
         return !syntax.DescendantNodes().Any(n => n is ExpressionStatementSyntax or AssignmentExpressionSyntax
             || n.IsKind(SyntaxKind.PreIncrementExpression) || n.IsKind(SyntaxKind.PreDecrementExpression)
             || n is PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.PostIncrementExpression or (int)SyntaxKind.PostDecrementExpression });
+    }
+
+    /// <summary>Whether nothing in the member body around <paramref name="node"/> reads <paramref name="local"/>.</summary>
+    private static bool IsNeverRead(ILocalSymbol local, SyntaxNode node, SemanticModel model)
+    {
+        var body = node.Ancestors().OfType<BlockSyntax>().LastOrDefault();
+        if (body is null) return false;
+        var flow = model.AnalyzeDataFlow(body);
+        return flow is { Succeeded: true } && !flow.ReadInside.Contains(local, SymbolEqualityComparer.Default);
     }
 
     private static bool InsideOwnType(SyntaxNode node, ISymbol referenced, SemanticModel model, CancellationToken ct)

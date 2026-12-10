@@ -132,6 +132,8 @@ public static class ImplementationComplexity
         /// one, so it reflects the path to the current node rather than how many have been seen.
         /// </summary>
         private bool _inNestedFunction;
+        /// <summary>Logical operators already counted as part of an enclosing run, so none is counted twice.</summary>
+        private readonly HashSet<SyntaxNode> _countedLogical = new();
 
         public void VisitChildren(SyntaxNode node, int nesting)
         {
@@ -177,6 +179,14 @@ public static class ImplementationComplexity
                     CountLogical(cond.Condition);
                     Visit(cond.WhenTrue, nesting + 1);
                     Visit(cond.WhenFalse, nesting + 1);
+                    return;
+                case BinaryExpressionSyntax logical
+                    when logical.Kind() is SyntaxKind.LogicalAndExpression or SyntaxKind.LogicalOrExpression
+                         && !_countedLogical.Contains(logical):
+                    // Wherever the expression sits: naming a condition as a local, returning it or
+                    // passing it as an argument does not make its operators cheaper to read.
+                    CountLogical(logical);
+                    VisitChildren(node, nesting);
                     return;
                 case InitializerExpressionSyntax init when TableArms(init) is { Count: >= 2 } arms:
                 {
@@ -238,20 +248,6 @@ public static class ImplementationComplexity
             VisitChildren(node, nesting);
         }
 
-        /// <summary>
-        /// The delegates in a collection, array or indexer initializer that are its elements' values:
-        /// <c>{ a, b }</c>, <c>{ { key, a } }</c> and <c>{ [key] = a }</c>.
-        /// </summary>
-        private static HashSet<SyntaxNode> TableArms(InitializerExpressionSyntax init)
-            => init.ChildNodes().SelectMany(TableElement).Where(n => n is AnonymousFunctionExpressionSyntax).ToHashSet();
-
-        private static IEnumerable<SyntaxNode> TableElement(SyntaxNode element) => element switch
-        {
-            AssignmentExpressionSyntax { Left: ImplicitElementAccessSyntax } a => new[] { a.Right },
-            InitializerExpressionSyntax { RawKind: (int)SyntaxKind.ComplexElementInitializerExpression } pair => pair.Expressions,
-            _ => new[] { element }
-        };
-
         private void VisitIf(IfStatementSyntax ifs, int nesting)
         {
             Score += 1 + nesting;
@@ -288,6 +284,7 @@ public static class ImplementationComplexity
                 var k = bin.Kind();
                 if (k is SyntaxKind.LogicalAndExpression or SyntaxKind.LogicalOrExpression)
                 {
+                    if (!_countedLogical.Add(bin)) continue;
                     if (prev != k) { Score += 1; prev = k; }
                 }
             }
@@ -301,6 +298,20 @@ public static class ImplementationComplexity
             _ => null
         };
     }
+
+    /// <summary>
+    /// The delegates in a collection, array or indexer initializer that are its elements' values:
+    /// <c>{ a, b }</c>, <c>{ { key, a } }</c> and <c>{ [key] = a }</c>.
+    /// </summary>
+    private static HashSet<SyntaxNode> TableArms(InitializerExpressionSyntax init)
+        => init.ChildNodes().SelectMany(TableElement).Where(n => n is AnonymousFunctionExpressionSyntax).ToHashSet();
+
+    private static IEnumerable<SyntaxNode> TableElement(SyntaxNode element) => element switch
+    {
+        AssignmentExpressionSyntax { Left: ImplicitElementAccessSyntax } a => new[] { a.Right },
+        InitializerExpressionSyntax { RawKind: (int)SyntaxKind.ComplexElementInitializerExpression } pair => pair.Expressions,
+        _ => new[] { element }
+    };
 
     // ---------------- Cyclomatic complexity ----------------
 
@@ -456,10 +467,10 @@ public static class ImplementationComplexity
     private sealed record Arm(IReadOnlyList<SyntaxNode> Code, int Nesting);
 
     /// <summary>
-    /// Finds the operations a method hides behind a selector parameter: a switch, switch expression or
-    /// if/else chain on an enum, a bool, or a parameter named or typed like a mode. The arms are
-    /// judged by what they do, never by how they are written, so arms pasted inline and arms that
-    /// call one private method each read the same.
+    /// Finds the operations a method hides behind a selector (see <see cref="SelectorSet"/>): a switch,
+    /// switch expression or if/else chain on it, or a table of delegates indexed by it, whose
+    /// delegates are the arms. The arms are judged by what they do, never by how they are written, so
+    /// arms pasted inline, arms that call one private method each and arms held in a table read the same.
     /// <para>An arm is an operation of its own when it calls a solution method no other arm calls,
     /// touches state of the method's type that no other arm touches, or writes that state (or commits
     /// a persistent write). Arms that only project values the method computed before branching, or
@@ -473,20 +484,20 @@ public static class ImplementationComplexity
         SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody?.Expression;
         if (body is null) return default;
 
-        var paramNames = method.Parameters.Where(IsSelectorCandidate).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
-        if (paramNames.Count == 0) return default;
+        var selectors = SelectorSet.Of(method, body, model);
+        if (selectors.IsEmpty) return default;
 
         DispatcherAnalysis best = default;
         foreach (var sw in body.DescendantNodesAndSelf().OfType<SwitchStatementSyntax>())
         {
-            if (!ReferencesParam(sw.Expression, paramNames)) continue;
+            if (!selectors.IsReferencedIn(sw.Expression)) continue;
             int n = NestingOf(sw, body) + 1;
             best = Better(best, Evaluate(sw.Sections.Select(s => new Arm(s.Statements.ToList<SyntaxNode>(), n)).ToList(), method, model));
         }
 
         foreach (var swe in body.DescendantNodesAndSelf().OfType<SwitchExpressionSyntax>())
         {
-            if (!ReferencesParam(swe.GoverningExpression, paramNames)) continue;
+            if (!selectors.IsReferencedIn(swe.GoverningExpression)) continue;
             int n = NestingOf(swe, body) + 1;
             best = Better(best, Evaluate(swe.Arms.Select(a => new Arm(new[] { a.Expression }, n)).ToList(), method, model));
         }
@@ -494,14 +505,14 @@ public static class ImplementationComplexity
         foreach (var ifs in body.DescendantNodesAndSelf().OfType<IfStatementSyntax>())
         {
             if (ifs.Parent is ElseClauseSyntax) continue; // only chain heads
-            if (!ReferencesParam(ifs.Condition, paramNames)) continue;
+            if (!selectors.IsReferencedIn(ifs.Condition)) continue;
 
             int n = NestingOf(ifs, body);
             var arms = new List<Arm>();
             IfStatementSyntax? cur = ifs;
             while (cur is not null)
             {
-                if (!ReferencesParam(cur.Condition, paramNames)) break;
+                if (!selectors.IsReferencedIn(cur.Condition)) break;
                 arms.Add(new Arm(cur.Statement.ChildNodes().ToList(), n + 1));
                 if (cur.Else?.Statement is IfStatementSyntax next) { cur = next; continue; }
                 if (cur.Else is { } tail) arms.Add(new Arm(tail.Statement.ChildNodes().ToList(), n + 1));
@@ -512,7 +523,51 @@ public static class ImplementationComplexity
             best = Better(best, Evaluate(arms, method, model));
         }
 
+        foreach (var access in body.DescendantNodesAndSelf().OfType<ElementAccessExpressionSyntax>())
+        {
+            if (!selectors.IsReferencedIn(access.ArgumentList)) continue;
+            if (DelegateTable(access.Expression, body, model) is not { } table) continue;
+            var tableModel = model.Compilation.GetSemanticModel(table.Initializer.SyntaxTree);
+            var arms = TableArms(table.Initializer)
+                .Select(a => new Arm(a.ChildNodes().ToList(), table.Nesting + 1))
+                .ToList();
+            best = Better(best, Evaluate(arms, method, tableModel));
+        }
+
         return best;
+    }
+
+    /// <summary>
+    /// The initializer of the table of delegates <paramref name="table"/> names — a field, property
+    /// or local initialized with a collection, dictionary or array of lambdas — and the nesting its
+    /// elements sit at: a table written in the method body is nested where it is written, one held
+    /// by a member is a declaration of its own.
+    /// </summary>
+    private static (InitializerExpressionSyntax Initializer, int Nesting)? DelegateTable(
+        ExpressionSyntax table, SyntaxNode body, SemanticModel model)
+    {
+        var symbol = model.GetSymbolInfo(table).Symbol;
+        if (symbol is not (IFieldSymbol or IPropertySymbol or ILocalSymbol)) return null;
+        foreach (var r in symbol.DeclaringSyntaxReferences)
+        {
+            var value = r.GetSyntax() switch
+            {
+                VariableDeclaratorSyntax v => v.Initializer?.Value,
+                PropertyDeclarationSyntax p => p.Initializer?.Value ?? p.ExpressionBody?.Expression,
+                _ => null
+            };
+            var init = value switch
+            {
+                BaseObjectCreationExpressionSyntax oc => oc.Initializer,
+                ArrayCreationExpressionSyntax ac => ac.Initializer,
+                ImplicitArrayCreationExpressionSyntax iac => iac.Initializer,
+                InitializerExpressionSyntax i => i,
+                _ => null
+            };
+            if (init is null || TableArms(init).Count < 2) continue;
+            return (init, init.SyntaxTree == body.SyntaxTree && body.Span.Contains(init.Span) ? NestingOf(init, body) : 0);
+        }
+        return null;
     }
 
     private static DispatcherAnalysis Better(DispatcherAnalysis a, DispatcherAnalysis b)
@@ -694,23 +749,201 @@ public static class ImplementationComplexity
         return ReadShapeSuffixes.Any(s => n.EndsWith(s, StringComparison.Ordinal));
     }
 
-    private static bool IsSelectorCandidate(IParameterSymbol p)
+    /// <summary>A value whose type or name reads like a selector: an enum, a bool (nullable or not), or named or typed like a mode.</summary>
+    private static bool IsSelectorCandidate(ITypeSymbol type, string name)
     {
-        if (p.Type.TypeKind == TypeKind.Enum || p.Type.SpecialType == SpecialType.System_Boolean) return true;
-        if (DispatchParamNames.Contains(p.Name)) return true;
-        var tn = p.Type.Name;
-        return DispatchTypeSuffixes.Any(s => tn.EndsWith(s, StringComparison.Ordinal));
+        type = Underlying(type);
+        if (type.TypeKind == TypeKind.Enum || type.SpecialType == SpecialType.System_Boolean) return true;
+        if (DispatchParamNames.Contains(name)) return true;
+        return DispatchTypeSuffixes.Any(s => type.Name.EndsWith(s, StringComparison.Ordinal));
     }
 
-    /// <summary>An enum parameter whose type/name marks it as an action/mode selector (not a read shape).</summary>
-    public static bool IsDispatchEnumParam(IParameterSymbol p)
-        => p.Type.TypeKind == TypeKind.Enum
-           && !IsReadShapeType(p.Type)
-           && (DispatchTypeSuffixes.Any(s => p.Type.Name.EndsWith(s, StringComparison.Ordinal))
-               || DispatchParamNames.Contains(p.Name));
+    /// <summary><c>T</c> for <c>Nullable&lt;T&gt;</c>; otherwise the type itself.</summary>
+    internal static ITypeSymbol Underlying(ITypeSymbol type)
+        => type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } n ? n.TypeArguments[0] : type;
 
-    public static IReadOnlyList<IParameterSymbol> DispatchEnumParams(IMethodSymbol m)
-        => m.Parameters.Where(IsDispatchEnumParam).ToList();
+    /// <summary>An enum whose type or holder's name marks it as an action/mode selector (not a read shape or [Flags]).</summary>
+    private static bool IsDispatchEnum(ITypeSymbol type, string name)
+    {
+        type = Underlying(type);
+        return type.TypeKind == TypeKind.Enum
+           && !IsReadShapeType(type)
+           && !IsFlagsEnum(type)
+           && (DispatchTypeSuffixes.Any(s => type.Name.EndsWith(s, StringComparison.Ordinal))
+               || DispatchParamNames.Contains(name));
+    }
+
+    /// <summary>
+    /// The mode selectors a method takes, named for the report: an action/mode enum parameter; a
+    /// string or integer parameter named like a mode that the body compares against literals (the
+    /// same choice with its type taken away); and an action/mode enum read off a parameter object
+    /// and branched on (the same choice moved into a request).
+    /// </summary>
+    public static IReadOnlyList<string> ModeSelectors(IMethodSymbol m, BaseMethodDeclarationSyntax syntax, SemanticModel model)
+    {
+        var selectors = new List<string>();
+        SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody?.Expression;
+        foreach (var p in m.Parameters)
+        {
+            if (IsDispatchEnum(p.Type, p.Name))
+                selectors.Add(Underlying(p.Type).Name);
+            else if (body is not null && IsStringOrInteger(p.Type) && DispatchParamNames.Contains(p.Name) && ComparedToLiteral(body, p.Name))
+                selectors.Add($"{p.Type.ToDisplayString()} {p.Name}");
+        }
+        if (body is null) return selectors;
+
+        foreach (var ma in BranchedOn(body).SelectMany(e => e.DescendantNodesAndSelf().OfType<MemberAccessExpressionSyntax>()))
+            if (ParameterMember(ma, m, model) is { } member && IsDispatchEnum(MemberType(member), member.Name))
+                selectors.Add(Underlying(MemberType(member)).Name);
+        return selectors.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    private static bool IsStringOrInteger(ITypeSymbol t)
+        => t.SpecialType is SpecialType.System_String or SpecialType.System_Int32 or SpecialType.System_Int64
+            or SpecialType.System_Int16 or SpecialType.System_Byte;
+
+    private static ITypeSymbol MemberType(ISymbol member) => member is IFieldSymbol f ? f.Type : ((IPropertySymbol)member).Type;
+
+    /// <summary>The expressions a body branches on: switch and switch-expression subjects, and if, loop and conditional conditions.</summary>
+    private static IEnumerable<ExpressionSyntax> BranchedOn(SyntaxNode body)
+        => body.DescendantNodesAndSelf().Select(n => n switch
+        {
+            SwitchStatementSyntax sw => sw.Expression,
+            SwitchExpressionSyntax swe => swe.GoverningExpression,
+            IfStatementSyntax ifs => ifs.Condition,
+            WhileStatementSyntax w => w.Condition,
+            ConditionalExpressionSyntax c => c.Condition,
+            _ => null
+        }).OfType<ExpressionSyntax>();
+
+    /// <summary>
+    /// Whether <paramref name="name"/> is switched on with literal cases, or compared to a literal
+    /// with <c>==</c>, <c>!=</c>, <c>is</c> or <c>Equals</c>.
+    /// </summary>
+    private static bool ComparedToLiteral(SyntaxNode body, string name)
+    {
+        static bool IsName(ExpressionSyntax e, string name) => e is IdentifierNameSyntax id && id.Identifier.Text == name;
+        static bool IsLiteral(SyntaxNode? e) => e is LiteralExpressionSyntax || e is ConstantPatternSyntax { Expression: LiteralExpressionSyntax };
+        foreach (var node in body.DescendantNodesAndSelf())
+        {
+            switch (node)
+            {
+                case SwitchStatementSyntax sw when IsName(sw.Expression, name)
+                    && sw.Sections.SelectMany(s => s.Labels).Any(l => l is CaseSwitchLabelSyntax { Value: LiteralExpressionSyntax }
+                        || l is CasePatternSwitchLabelSyntax { Pattern: var pattern } && IsLiteral(pattern)):
+                case SwitchExpressionSyntax swe when IsName(swe.GoverningExpression, name) && swe.Arms.Any(a => IsLiteral(a.Pattern)):
+                case BinaryExpressionSyntax b when b.Kind() is SyntaxKind.EqualsExpression or SyntaxKind.NotEqualsExpression
+                    && (IsName(b.Left, name) && IsLiteral(b.Right) || IsName(b.Right, name) && IsLiteral(b.Left)):
+                case IsPatternExpressionSyntax ip when IsName(ip.Expression, name) && IsLiteral(ip.Pattern):
+                    return true;
+                case InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.Text: "Equals" } ma } inv
+                    when inv.ArgumentList.Arguments.Any(a => IsLiteral(a.Expression))
+                         && (IsName(ma.Expression, name) || inv.ArgumentList.Arguments.Any(a => IsName(a.Expression, name))):
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>The field or property <c>p.M</c> reads when <c>p</c> is a parameter of <paramref name="method"/>; otherwise null.</summary>
+    private static ISymbol? ParameterMember(MemberAccessExpressionSyntax ma, IMethodSymbol method, SemanticModel model)
+    {
+        if (ma.Expression is not IdentifierNameSyntax receiver) return null;
+        if (model.GetSymbolInfo(receiver).Symbol is not IParameterSymbol p
+            || !SymbolEqualityComparer.Default.Equals(p.ContainingSymbol, method)) return null;
+        return model.GetSymbolInfo(ma.Name).Symbol is IFieldSymbol or IPropertySymbol ? model.GetSymbolInfo(ma.Name).Symbol : null;
+    }
+
+    /// <summary>
+    /// What a method can branch on as a selector: parameters whose type or name reads like one
+    /// (<see cref="IsSelectorCandidate"/>), type parameters (a <c>typeof(T)</c> test picks an
+    /// operation as surely as an enum does), members of a parameter that read like one
+    /// (<c>request.Action</c>), and locals assigned directly from any of these. Copying the choice
+    /// into a local or a request object does not make it any less a choice.
+    /// </summary>
+    private sealed class SelectorSet
+    {
+        private readonly HashSet<string> _names;
+        private readonly HashSet<string> _paths;
+
+        private SelectorSet(HashSet<string> names, HashSet<string> paths) => (_names, _paths) = (names, paths);
+
+        public bool IsEmpty => _names.Count == 0 && _paths.Count == 0;
+
+        public static SelectorSet Of(IMethodSymbol method, SyntaxNode body, SemanticModel model)
+        {
+            var names = method.Parameters.Where(p => IsSelectorCandidate(p.Type, p.Name)).Select(p => p.Name)
+                .Concat(method.TypeParameters.Select(t => t.Name))
+                .ToHashSet(StringComparer.Ordinal);
+            var paths = body.DescendantNodesAndSelf().OfType<MemberAccessExpressionSyntax>()
+                .Where(ma => ParameterMember(ma, method, model) is { } member && IsSelectorCandidate(MemberType(member), member.Name))
+                .Select(Path)
+                .ToHashSet(StringComparer.Ordinal);
+            var set = new SelectorSet(names, paths);
+
+            var copies = new List<(string Local, ExpressionSyntax Value)>();
+            foreach (var n in body.DescendantNodesAndSelf())
+            {
+                if (n is VariableDeclaratorSyntax { Initializer.Value: var value } v)
+                    copies.Add((v.Identifier.Text, value));
+                else if (n is AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression, Left: IdentifierNameSyntax id } a
+                         && model.GetSymbolInfo(id).Symbol is ILocalSymbol)
+                    copies.Add((id.Identifier.Text, a.Right));
+            }
+            bool grew = true;
+            while (grew)
+            {
+                grew = false;
+                foreach (var (local, value) in copies)
+                    if (!names.Contains(local) && set.IsSelector(value))
+                        grew |= names.Add(local);
+            }
+            return set;
+        }
+
+        private static string Path(MemberAccessExpressionSyntax ma) => $"{((IdentifierNameSyntax)ma.Expression).Identifier.Text}.{ma.Name.Identifier.Text}";
+
+        /// <summary>Whether an expression is a selector itself, give or take parentheses and casts.</summary>
+        private bool IsSelector(ExpressionSyntax e)
+        {
+            while (e is ParenthesizedExpressionSyntax or CastExpressionSyntax)
+                e = e is ParenthesizedExpressionSyntax p ? p.Expression : ((CastExpressionSyntax)e).Expression;
+            return e switch
+            {
+                IdentifierNameSyntax id => _names.Contains(id.Identifier.Text),
+                MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax } ma => _paths.Contains(Path(ma)),
+                _ => false
+            };
+        }
+
+        public bool IsReferencedIn(SyntaxNode node)
+            => node.DescendantNodesAndSelf().Any(n => n switch
+            {
+                IdentifierNameSyntax id => _names.Contains(id.Identifier.Text),
+                MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax } ma => _paths.Contains(Path(ma)),
+                _ => false
+            });
+
+        /// <summary>
+        /// Whether the node reads current state: a non-constant field or property of
+        /// <paramref name="owner"/>, or a local loaded from one or from a call (<c>var current =
+        /// LoadState(id)</c>). A local computed from the parameters alone is not state.
+        /// </summary>
+        public bool ReadsStateIn(SyntaxNode node, INamedTypeSymbol owner, SemanticModel model)
+            => node.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                .Where(id => !_names.Contains(id.Identifier.Text))
+                .Any(id => model.GetSymbolInfo(id).Symbol switch
+                {
+                    ILocalSymbol local => local.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var value }
+                        && value.DescendantNodesAndSelf().Any(n => n is InvocationExpressionSyntax
+                            || n is IdentifierNameSyntax v && IsOwnState(model.GetSymbolInfo(v).Symbol, owner))),
+                    var symbol => IsOwnState(symbol, owner),
+                });
+
+        private static bool IsOwnState(ISymbol? symbol, INamedTypeSymbol owner)
+            => symbol is IFieldSymbol { IsConst: false } or IPropertySymbol
+               && SymbolEqualityComparer.Default.Equals(symbol.ContainingType.OriginalDefinition, owner.OriginalDefinition);
+    }
 
     /// <summary>Method name (less any Async suffix) begins with a generic, content-free verb.</summary>
     public static bool IsGenericVerb(string methodName)
@@ -719,35 +952,35 @@ public static class ImplementationComplexity
         return GenericVerbs.Any(v => n.StartsWith(v, StringComparison.Ordinal));
     }
 
-    private static readonly string[] StateEngineVocab =
-    {
-        "Transition", "CanTransition", "StateMachine", "FromState", "ToState",
-        "AllowedTransitions", "WorkflowState", "ApplyTransition"
-    };
-
     /// <summary>
-    /// Heuristic: does the body read like a real state-machine entry point rather than a thin
-    /// action dispatcher? A transition engine validates current state and centralizes transition
-    /// rules/side-effects (transition tables, a domain ApplyTransition, From/To state). Those are
-    /// legitimate and should NOT draw the generic-dispatcher penalty — the asymmetry is
-    /// deliberate: a generic action method is bad <i>unless</i> it proves it is a transition engine.
+    /// Whether the body is a state-machine entry point rather than a thin action dispatcher: it
+    /// checks the selector against the current state — both read in one condition or switch subject
+    /// (<c>if (!CanTransition(current, action))</c>, <c>switch ((_state, action))</c>), or used
+    /// together as a key into a transition table (<c>_next[(_state, action)]</c>). A transition engine
+    /// legitimately routes several actions through one door, so it does not draw the dispatcher
+    /// rules. Decided by structure, never by names: a field called <c>_lastTransition</c> that is only
+    /// written proves nothing.
     /// </summary>
-    public static bool LooksLikeStateEngine(BaseMethodDeclarationSyntax syntax)
+    public static bool LooksLikeStateEngine(IMethodSymbol method, BaseMethodDeclarationSyntax syntax, SemanticModel model)
     {
         SyntaxNode? body = (SyntaxNode?)syntax.Body ?? syntax.ExpressionBody?.Expression;
         if (body is null) return false;
-        foreach (var node in body.DescendantNodes())
-        {
-            string? name = node switch
+        var selectors = SelectorSet.Of(method, body, model);
+        if (selectors.IsEmpty) return false;
+        // A table lookup's key is its argument lists, down a chain of indexers (Table[_state][action]);
+        // the table itself is not state the selector is checked against.
+        var lookups = body.DescendantNodesAndSelf().OfType<ElementAccessExpressionSyntax>()
+            .Where(ea => ea.Parent is not ElementAccessExpressionSyntax { Expression: var e } || e != ea)
+            .Select(ea =>
             {
-                IdentifierNameSyntax id => id.Identifier.Text,
-                MemberAccessExpressionSyntax ma => ma.Name.Identifier.Text,
-                _ => null
-            };
-            if (name is not null && StateEngineVocab.Any(v => name.Contains(v, StringComparison.Ordinal)))
-                return true;
-        }
-        return false;
+                var keys = new List<SyntaxNode>();
+                for (ExpressionSyntax cur = ea; cur is ElementAccessExpressionSyntax access; cur = access.Expression)
+                    keys.Add(access.ArgumentList);
+                return keys;
+            });
+        var checks = BranchedOn(body).Select(e => new List<SyntaxNode> { e }).Concat(lookups);
+        return checks.Any(check => check.Any(selectors.IsReferencedIn)
+            && check.Any(n => selectors.ReadsStateIn(n, method.ContainingType, model)));
     }
 
     public static bool IsFlagsEnum(ITypeSymbol t)

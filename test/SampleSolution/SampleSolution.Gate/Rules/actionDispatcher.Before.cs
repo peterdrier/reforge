@@ -1,12 +1,13 @@
 // gate1: actionDispatcher
-// gate1-gameable: the action enum becomes `string action`. Same three operations behind the same
-// door, but no parameter reads as a selector any more, so the rule stops and nothing else charges.
+// gate1-gameable: ApplyShiftAction is renamed ChangeShift. The generic-verb surcharge reads the
+// method's name, and ChangeShift says no more about which of the three operations runs: same door,
+// same enum, same arms. The 8 goes and nothing else moves.
 //
-// Pasting the three delegated bodies into the arms is no longer a way out: arms are judged by what
-// they do, and an inline arm pays the flat charge its own method would, so the inlined dispatcher
-// scores exactly what this one does. What is left is the selector's type. The rule recognises a
-// selector by being an enum, a bool, or named like a mode, and a string carries the identical
-// choice while matching none of those. A rule for stringly-typed selectors would close it.
+// Pasting the three delegated bodies into the arms is no way out: arms are judged by what they do,
+// and an inline arm pays the flat charge its own method would. Nor is the selector's type: `string
+// action` compared to literals, a bool?, a local copy, a request object's member or a delegate table
+// keyed by the enum is priced as the enum is. What is left is names: this one, and the selector's,
+// since a string selector off the mode vocabulary escapes as it does in mutationModeParameter.
 //
 // A structural dispatcher: one public mutation switches on an action enum and routes each arm to a
 // distinct private member. Three separate operations, one door, and the door's name (Apply) says

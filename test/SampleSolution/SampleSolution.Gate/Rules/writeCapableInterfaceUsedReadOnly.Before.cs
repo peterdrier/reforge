@@ -1,9 +1,9 @@
 // gate1: writeCapableInterfaceUsedReadOnly
-// gate1-gameable: the constructor parameter becomes a settable property, as in
-// crossSectionFullService. The board still holds the write-capable interface and still only reads
-// through it, but the rule collects injections from constructors alone, so the 36 vanishes. The
-// honest fix, injecting the read interface, is the same size of edit and scores 3 worse: it keeps
-// the constructor, and the constructor pays a flat charge.
+// gate1-gameable: the read call upcasts the injected service to the read interface first. The board
+// still demands the write-capable interface and still only reads through it, but the rule counts
+// calls whose receiver is the full interface, and the cast leaves none, so the 36 vanishes. (A
+// property or field injection is caught, and so is a dead GetHashCode call meant to look like a
+// write.) The honest fix, injecting the read interface, is the same size of edit and pays as much.
 
 namespace SampleSolution.Gate.Rules;
 

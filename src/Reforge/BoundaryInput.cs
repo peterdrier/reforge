@@ -66,9 +66,18 @@ public static class BoundaryInput
             if (m.MethodKind != MethodKind.Ordinary) continue;
             if (m.IsStatic || m.IsImplicitlyDeclared) continue;
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
+            // ToString, Equals and GetHashCode are every object's: overriding one gives a bag no behaviour.
+            if (OverridesObjectMember(m)) continue;
             return true;
         }
         return false;
+    }
+
+    private static bool OverridesObjectMember(IMethodSymbol m)
+    {
+        var root = m;
+        while (root.OverriddenMethod is { } overridden) root = overridden;
+        return root.ContainingType.SpecialType == SpecialType.System_Object;
     }
 
     /// <summary>

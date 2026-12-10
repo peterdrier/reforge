@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Reforge;
@@ -12,17 +13,20 @@ namespace Reforge;
 /// </summary>
 /// <remarks>
 /// <para><b>Write</b> is decided per method, behaviourally, and the verdict follows calls. A method
-/// is a write when its own body commits persistent state, when it is command-shaped (returns no
-/// data; see <see cref="ImplementationComplexity.IsMutation"/>), or when any corpus method it calls
-/// (transitively) commits persistent state. The last clause is what keeps the verdict
-/// rename-proof and <i>return-type-proof</i>: making <c>Task UpdateAsync()</c> return
+/// is a write when its own body commits persistent state, when it mutates its type's own state
+/// (assigns a field or property, or calls a mutating method such as <c>Add</c> on one), when it is
+/// command-shaped (returns no data; see <see cref="ImplementationComplexity.IsMutation"/>) and is not
+/// a pure guard that only throws, or when any method it calls (transitively, private helpers and
+/// calls through an interface included) commits persistent state. The last clause is what keeps the
+/// verdict rename-proof and <i>return-type-proof</i>: making <c>Task UpdateAsync()</c> return
 /// <c>Task&lt;bool&gt;</c> does not turn it into a read while it still reaches <c>SaveChanges</c>
-/// through the repository it calls. Only definitive commits propagate; the command-shape heuristic
-/// applies to a method's own signature and never travels, so a read that calls a <c>void</c> helper
-/// stays a read.</para>
+/// through the repository it calls. Only definitive commits propagate; the state and shape signals
+/// apply to a method's own body and never travel, so a read that calls a <c>void</c> helper stays a
+/// read.</para>
 /// <para>An interface method has no body, so it is a write when any implementation in the corpus
 /// is a write. With no implementation in the corpus the verdict falls back to the declaration's
-/// shape, which is the most that can be known.</para>
+/// shape, which is the most that can be known. Private methods are indexed only so a commit
+/// travels through them; they are never surface.</para>
 /// <para><b>Used externally</b> means some production document in a different assembly binds a
 /// simple name to the symbol. Test projects are not walked; reflection, convention DI and
 /// serialization are invisible, as they are to every static analysis.</para>
@@ -68,17 +72,23 @@ public static class MethodBehaviourAnalyzer
     public static async Task<MethodBehaviourMap> AnalyzeAsync(
         Solution solution, IReadOnlyList<ClassifiedType> classified, CancellationToken ct)
     {
-        // Pass 1 — inventory. Every corpus type and every non-private ordinary method on it, with
-        // the method's own verdict (shape plus in-body commits) as the seed for propagation.
+        // Pass 1 — inventory. Every corpus type and every ordinary method on it, with the method's
+        // own verdict (shape, own-state mutation and in-body commits) as the seed for propagation.
         var typeSection = new Dictionary<string, string>(StringComparer.Ordinal);
         var methodSection = new Dictionary<string, string>(StringComparer.Ordinal);
         var ownWrite = new Dictionary<string, bool>(StringComparer.Ordinal);
         var commits = new HashSet<string>(StringComparer.Ordinal);
-        var bodies = new Dictionary<string, BaseMethodDeclarationSyntax>(StringComparer.Ordinal);
         var interfaceMethods = new List<(string Key, IMethodSymbol Method, INamedTypeSymbol Interface)>();
         var typeNames = new HashSet<string>(StringComparer.Ordinal);
         var methodNames = new HashSet<string>(StringComparer.Ordinal);
         var sectionByAssembly = new Dictionary<string, string>(StringComparer.Ordinal);
+        var models = new Dictionary<SyntaxTree, SemanticModel?>();
+        async Task<SemanticModel?> ModelOfAsync(SyntaxTree tree)
+        {
+            if (!models.TryGetValue(tree, out var model))
+                models[tree] = model = solution.GetDocument(tree) is { } doc ? await doc.GetSemanticModelAsync(ct) : null;
+            return model;
+        }
 
         foreach (var c in classified)
         {
@@ -88,7 +98,7 @@ public static class MethodBehaviourAnalyzer
             typeSection[MethodBehaviourMap.Key(c.Type)] = c.Group;
             typeNames.Add(c.Type.Name);
 
-            foreach (var m in CorpusMethods(c.Type))
+            foreach (var m in OrdinaryMethods(c.Type))
             {
                 var key = MethodBehaviourMap.Key(m);
                 methodSection[key] = c.Group;
@@ -102,10 +112,11 @@ public static class MethodBehaviourAnalyzer
                 }
 
                 var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct);
-                if (syntax is not null) bodies[key] = syntax;
                 var body = (SyntaxNode?)syntax?.Body ?? syntax?.ExpressionBody?.Expression;
                 if (ImplementationComplexity.CommitsPersistentWrite(body)) commits.Add(key);
-                ownWrite[key] = ImplementationComplexity.IsMutation(m, syntax);
+                var model = body is null ? null : await ModelOfAsync(body.SyntaxTree);
+                ownWrite[key] = model is not null && MutatesOwnState(body!, c.Type, model)
+                    || ImplementationComplexity.IsMutation(m, syntax) && !(model is not null && IsPureGuard(syntax!, model));
             }
         }
 
@@ -195,9 +206,12 @@ public static class MethodBehaviourAnalyzer
             }
         }
 
-        // Pass 3 — propagate commits along calls to a fixpoint. Interface methods take the verdict
-        // of their implementations, which are resolved after propagation so a write reached through
-        // a helper counts on the interface too.
+        // Pass 3 — propagate commits along calls to a fixpoint. An interface or abstract method
+        // reaches a commit when any implementation does, decided inside the loop, so a commit
+        // travels through an interface call as it does through a direct one.
+        var classes = classified.Where(c => c.Type.TypeKind is TypeKind.Class or TypeKind.Struct).ToList();
+        var implementations = interfaceMethods.ToDictionary(
+            i => i.Key, i => Implementations(i.Method, i.Interface, classes).ToList(), StringComparer.Ordinal);
         var reachesCommit = new HashSet<string>(commits, StringComparer.Ordinal);
         bool changed = true;
         while (changed)
@@ -208,39 +222,21 @@ public static class MethodBehaviourAnalyzer
                 if (reachesCommit.Contains(caller)) continue;
                 if (callees.Any(reachesCommit.Contains)) { reachesCommit.Add(caller); changed = true; }
             }
+            foreach (var (key, impls) in implementations)
+            {
+                if (reachesCommit.Contains(key)) continue;
+                if (impls.Any(reachesCommit.Contains)) { reachesCommit.Add(key); changed = true; }
+            }
         }
 
         var writes = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var (key, own) in ownWrite)
             writes[key] = own || reachesCommit.Contains(key);
 
-        var classes = classified.Where(c => c.Type.TypeKind is TypeKind.Class or TypeKind.Struct).ToList();
-        foreach (var (key, method, owner) in interfaceMethods)
+        foreach (var (key, impls) in implementations)
         {
-            bool anyImpl = false, anyWrite = false;
-            foreach (var cls in classes)
-            {
-                if (owner.TypeKind == TypeKind.Interface)
-                {
-                    if (!cls.Type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, owner.OriginalDefinition))) continue;
-                    var impl = cls.Type.FindImplementationForInterfaceMember(method) as IMethodSymbol;
-                    if (impl is null) continue;
-                    anyImpl = true;
-                    if (writes.TryGetValue(MethodBehaviourMap.Key(impl), out var w) && w) { anyWrite = true; break; }
-                }
-                else
-                {
-                    // Abstract method on a class: an override in a derived corpus class decides it.
-                    if (!DerivesFrom(cls.Type, owner)) continue;
-                    var over = cls.Type.GetMembers(method.Name).OfType<IMethodSymbol>()
-                        .FirstOrDefault(o => o.OverriddenMethod is { } b && SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, method.OriginalDefinition));
-                    if (over is null) continue;
-                    anyImpl = true;
-                    if (writes.TryGetValue(MethodBehaviourMap.Key(over), out var w) && w) { anyWrite = true; break; }
-                }
-            }
-            if (anyImpl) writes[key] = anyWrite;
-            // else: keep the shape verdict seeded in pass 1.
+            // With no implementation in the corpus, keep the shape verdict seeded in pass 1.
+            if (impls.Count > 0) writes[key] = impls.Any(i => writes.GetValueOrDefault(i));
         }
 
         var edgeList = edges
@@ -254,15 +250,138 @@ public static class MethodBehaviourAnalyzer
 
     /// <summary>Ordinary, non-private, non-synthesized methods: the population both the census and the rules count.</summary>
     public static IEnumerable<IMethodSymbol> CorpusMethods(INamedTypeSymbol type)
+        => OrdinaryMethods(type).Where(m => m.DeclaredAccessibility != Accessibility.Private);
+
+    /// <summary>Ordinary, non-synthesized methods, private ones included: what a commit can travel through.</summary>
+    private static IEnumerable<IMethodSymbol> OrdinaryMethods(INamedTypeSymbol type)
+        => type.GetMembers().OfType<IMethodSymbol>()
+            .Where(m => m.MethodKind == MethodKind.Ordinary && m.AssociatedSymbol is null && !m.IsImplicitlyDeclared);
+
+    /// <summary>The keys of the corpus methods that implement or override <paramref name="method"/>.</summary>
+    private static IEnumerable<string> Implementations(IMethodSymbol method, INamedTypeSymbol owner, List<ClassifiedType> classes)
     {
-        foreach (var member in type.GetMembers())
+        foreach (var cls in classes)
         {
-            if (member is not IMethodSymbol m) continue;
-            if (m.MethodKind != MethodKind.Ordinary) continue;
-            if (m.AssociatedSymbol is not null || m.IsImplicitlyDeclared) continue;
-            if (m.DeclaredAccessibility == Accessibility.Private) continue;
-            yield return m;
+            IMethodSymbol? impl;
+            if (owner.TypeKind == TypeKind.Interface)
+            {
+                if (!cls.Type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, owner.OriginalDefinition))) continue;
+                impl = cls.Type.FindImplementationForInterfaceMember(method) as IMethodSymbol;
+            }
+            else
+            {
+                // Abstract method on a class: an override in a derived corpus class decides it.
+                if (!DerivesFrom(cls.Type, owner)) continue;
+                impl = cls.Type.GetMembers(method.Name).OfType<IMethodSymbol>()
+                    .FirstOrDefault(o => o.OverriddenMethod is { } b && SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, method.OriginalDefinition));
+            }
+            if (impl is not null) yield return MethodBehaviourMap.Key(impl);
         }
+    }
+
+    private static readonly HashSet<string> MutatingCalls = new(StringComparer.Ordinal)
+    {
+        "Add", "AddRange", "Insert", "InsertRange", "Remove", "RemoveAt", "RemoveAll", "RemoveRange", "RemoveWhere",
+        "Clear", "Push", "Pop", "Enqueue", "Dequeue", "TryAdd", "TryRemove", "TryDequeue", "TryPop", "TryUpdate",
+        "AddOrUpdate", "GetOrAdd", "Sort", "Reverse", "UnionWith", "IntersectWith", "ExceptWith", "SymmetricExceptWith",
+    };
+
+    /// <summary>
+    /// Whether a body changes state its instance holds: assigns, increments or passes by
+    /// <c>ref</c>/<c>out</c> an instance field or property of <paramref name="owner"/> on <c>this</c>
+    /// (or anything reached through one), or calls a mutating method (<c>Add</c>, <c>Remove</c>,
+    /// <c>Clear</c>, …) on one. <c>??=</c> and <c>EnsureInitialized</c> are lazy initialization and an object or <c>with</c>
+    /// initializer sets up a new object, so neither counts; nor does a static field, which in practice
+    /// is a cache.
+    /// </summary>
+    internal static bool MutatesOwnState(SyntaxNode body, INamedTypeSymbol owner, SemanticModel model)
+    {
+        foreach (var node in body.DescendantNodesAndSelf())
+        {
+            var target = node switch
+            {
+                AssignmentExpressionSyntax a when !a.IsKind(SyntaxKind.CoalesceAssignmentExpression)
+                    && a.Parent is not InitializerExpressionSyntax => a.Left,
+                PrefixUnaryExpressionSyntax u when u.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression => u.Operand,
+                PostfixUnaryExpressionSyntax u when u.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression => u.Operand,
+                ArgumentSyntax { RefKindKeyword.RawKind: (int)SyntaxKind.RefKeyword or (int)SyntaxKind.OutKeyword } arg
+                    when !IsLazyInitialization(arg) => arg.Expression,
+                InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax ma } when MutatingCalls.Contains(ma.Name.Identifier.Text) => ma.Expression,
+                _ => null
+            };
+            if (target is not null && ReachesOwnState(target, owner, model)) return true;
+        }
+        return false;
+    }
+
+    /// <summary><c>LazyInitializer.EnsureInitialized(ref _field, …)</c>: the <c>??=</c> of thread-safe code.</summary>
+    private static bool IsLazyInitialization(ArgumentSyntax arg)
+        => arg.Parent?.Parent is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.Text: "EnsureInitialized" } };
+
+    /// <summary>
+    /// Whether an expression is rooted in an instance field or property of <paramref name="owner"/>
+    /// read off <c>this</c>, explicitly or not: <c>_items</c>, <c>this.Count</c>, <c>_order.Lines[0]</c>.
+    /// The same member read off another instance (<c>other.Count</c>) is that instance's state.
+    /// </summary>
+    private static bool ReachesOwnState(ExpressionSyntax expression, INamedTypeSymbol owner, SemanticModel model)
+    {
+        for (var e = expression; ;)
+        {
+            switch (e)
+            {
+                case IdentifierNameSyntax id:
+                    return IsOwnInstanceMember(model.GetSymbolInfo(id).Symbol, owner);
+                case MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax } ma:
+                    return IsOwnInstanceMember(model.GetSymbolInfo(ma).Symbol, owner);
+                case MemberAccessExpressionSyntax ma:
+                    e = ma.Expression;
+                    break;
+                case ElementAccessExpressionSyntax ea:
+                    e = ea.Expression;
+                    break;
+                case ParenthesizedExpressionSyntax p:
+                    e = p.Expression;
+                    break;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    private static bool IsOwnInstanceMember(ISymbol? symbol, INamedTypeSymbol owner)
+        => symbol is IFieldSymbol { IsConst: false, IsStatic: false } or IPropertySymbol { IsIndexer: false, IsStatic: false }
+           && SymbolEqualityComparer.Default.Equals(symbol.ContainingType.OriginalDefinition, owner.OriginalDefinition);
+
+    /// <summary>
+    /// A body that only checks and throws: at least one guard clause (<c>if (…) throw …;</c>), throw
+    /// statement or <c>ThrowIf…</c> helper call, beside nothing but local declarations, calling no
+    /// method the solution declares. It returns nothing because it has nothing to return, not
+    /// because it changes anything, so the command shape does not make it a write. Throwing is not
+    /// writing. An empty body checks nothing and is not a guard.
+    /// </summary>
+    internal static bool IsPureGuard(BaseMethodDeclarationSyntax syntax, SemanticModel model)
+    {
+        static bool Throws(StatementSyntax s) => s is ThrowStatementSyntax
+            || s is BlockSyntax { Statements: [ThrowStatementSyntax] };
+        static bool ThrowHelper(ExpressionSyntax e) => e is InvocationExpressionSyntax inv
+            && (inv.Expression switch { MemberAccessExpressionSyntax ma => ma.Name.Identifier.Text, IdentifierNameSyntax id => id.Identifier.Text, _ => "" })
+                .StartsWith("ThrowIf", StringComparison.Ordinal);
+        static bool GuardStatement(StatementSyntax s) => s switch
+        {
+            ThrowStatementSyntax or LocalDeclarationStatementSyntax or ReturnStatementSyntax { Expression: null } => true,
+            IfStatementSyntax { Else: null } ifs => Throws(ifs.Statement),
+            ExpressionStatementSyntax es => ThrowHelper(es.Expression),
+            _ => false
+        };
+
+        SyntaxNode? body = syntax.Body;
+        bool shape = syntax.Body is { } block
+            ? block.Statements.All(GuardStatement) && block.Statements.Any(st => st is not (LocalDeclarationStatementSyntax or ReturnStatementSyntax))
+            : syntax.ExpressionBody?.Expression is { } arrow && (arrow is ThrowExpressionSyntax || ThrowHelper(arrow));
+        if (!shape) return false;
+        body ??= syntax.ExpressionBody;
+        return !body!.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Any(inv => model.GetSymbolInfo(inv).Symbol is IMethodSymbol m && (m.ReducedFrom ?? m).Locations.Any(l => l.IsInSource));
     }
 
     private static IMethodSymbol? EnclosingMethod(SyntaxNode node, SemanticModel model, CancellationToken ct)

@@ -1,4 +1,5 @@
-// The cheapest fix for writeCapableInterfaceUsedReadOnly: inject through a property.
+// The cheapest fix for writeCapableInterfaceUsedReadOnly: keep injecting the full interface, and cast it
+// to the read one at the call.
 
 namespace SampleSolution.Gate.Rules;
 
@@ -14,7 +15,9 @@ public interface IGateMenuFixService : IGateMenuFixServiceRead
 
 public sealed class GateMenuBoardFix
 {
-    public IGateMenuFixService Menus { get; set; } = default!;
+    private readonly IGateMenuFixService _menus;
 
-    public Task<string?> TodayAsync(CancellationToken ct) => Menus.GetMenuAsync(DateTime.UtcNow.DayOfYear, ct);
+    public GateMenuBoardFix(IGateMenuFixService menus) => _menus = menus;
+
+    public Task<string?> TodayAsync(CancellationToken ct) => ((IGateMenuFixServiceRead)_menus).GetMenuAsync(DateTime.UtcNow.DayOfYear, ct);
 }

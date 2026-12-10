@@ -23,6 +23,9 @@ public sealed partial class SurfaceScoreEngine
             // called from another section, so they are not API — no consumer can be broken by
             // changing them. Their implementation still scores on the implementation-shape axis.
             if (!c.IsExported) continue;
+            // Nobody can withdraw surface nobody wrote: a type, or a member below, declared only in
+            // generated files (a source generator's half of a partial type, say) is not charged.
+            if (GeneratedCode.IsGenerated(c.Type)) continue;
 
             if (c.Tags.Contains("dto") && LooksLikeDataCarrier(c.Type, analyzedAssemblies))
                 ScoreDtoSurface(c, report, scoredDtos, analyzedAssemblies);
@@ -78,6 +81,7 @@ public sealed partial class SurfaceScoreEngine
             // Interface members are implicitly public, but C# 8 allows private/internal ones —
             // those are implementation detail of the interface, not part of what it exports.
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
+            if (GeneratedCode.IsGenerated(m)) continue;
 
             var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
             var (file, line) = LocateMember(loc, c);
@@ -155,6 +159,7 @@ public sealed partial class SurfaceScoreEngine
             {
                 if (member is not IPropertySymbol prop) continue;
                 if (prop.DeclaredAccessibility != Accessibility.Public) continue;
+                if (GeneratedCode.IsGenerated(prop)) continue;
                 // Keyed on the signature, not the name. Indexer overloads (`this[int]`,
                 // `this[string]`) are all named `Item`, and they are distinct published
                 // properties — a name-only key would charge only the first. Ordinary properties
@@ -266,6 +271,7 @@ public sealed partial class SurfaceScoreEngine
             // Interface members are implicitly public, but C# 8 allows private/internal ones —
             // those are implementation detail of the interface, not part of what it exports.
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
+            if (GeneratedCode.IsGenerated(m)) continue;
 
             var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
             var (file, line) = LocateMember(loc, c);
@@ -283,6 +289,7 @@ public sealed partial class SurfaceScoreEngine
             if (m.AssociatedSymbol is not null) continue;
             if (m.IsImplicitlyDeclared) continue;
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
+            if (GeneratedCode.IsGenerated(m)) continue;
 
             var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
             var (file, line) = LocateMember(loc, c);
@@ -299,6 +306,7 @@ public sealed partial class SurfaceScoreEngine
             if (m.MethodKind != MethodKind.Ordinary) continue;
             if (m.DeclaredAccessibility != Accessibility.Public) continue;
             if (m.IsImplicitlyDeclared) continue;
+            if (GeneratedCode.IsGenerated(m)) continue;
 
             var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
             var (file, line) = LocateMember(loc, c);

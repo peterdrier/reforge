@@ -303,7 +303,7 @@ public class SectionMetricsTests
                 .OfType<BaseMethodDeclarationSyntax>()
                 .FirstOrDefault())
             .Count(bm => bm is not null
-                         && !GeneratedCode.IsGeneratedFile(bm.SyntaxTree.FilePath)
+                         && !GeneratedCode.IsGenerated(bm.SyntaxTree)
                          && (bm.Body is not null || bm.ExpressionBody is not null));
 
         Assert.Equal(expected, solution.Methods);

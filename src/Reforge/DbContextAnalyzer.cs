@@ -10,81 +10,61 @@ namespace Reforge;
 public static class DbContextAnalyzer
 {
     /// <summary>
-    /// Finds all DbSet property accesses within a class through its DbContext fields/properties.
-    /// Returns (DbSetPropertyName, Location, SourceLineText) tuples.
+    /// Finds all DbSet accesses within a class, through any expression of DbContext type: a field,
+    /// property, constructor or primary-constructor parameter, method parameter or local. A
+    /// <c>Set&lt;TEntity&gt;()</c> call counts as the context's <c>DbSet&lt;TEntity&gt;</c> property,
+    /// since it reaches the same table. Returns (DbSetPropertyName, Location, SourceLineText) tuples.
     /// </summary>
+    /// <param name="memberNames">When given, only accesses to these DbSet names (and <c>Set</c>) are
+    /// resolved, which keeps the semantic lookups to the accesses a caller can use.</param>
     public static async Task<List<(string DbSetName, Location Location, string SourceLine)>> FindDbSetAccessesAsync(
-        INamedTypeSymbol typeSymbol, Solution solution, CancellationToken ct)
+        INamedTypeSymbol typeSymbol, Solution solution, CancellationToken ct, IReadOnlySet<string>? memberNames = null)
     {
-        // Find DbContext fields and properties in this class
-        var dbContextNames = new HashSet<string>();
-
-        foreach (var member in typeSymbol.GetMembers())
-        {
-            switch (member)
-            {
-                case IFieldSymbol field when IsDbContextType(field.Type):
-                    dbContextNames.Add(field.Name);
-                    break;
-                case IPropertySymbol prop when IsDbContextType(prop.Type):
-                    dbContextNames.Add(prop.Name);
-                    break;
-            }
-        }
-
         var results = new List<(string DbSetName, Location Location, string SourceLine)>();
 
-        if (dbContextNames.Count == 0)
-            return results;
-
-        // Find all member accesses on these fields in the class's source
-        foreach (var location in typeSymbol.Locations.Where(l => l.IsInSource))
+        foreach (var declRef in typeSymbol.DeclaringSyntaxReferences)
         {
-            var tree = location.SourceTree!;
-            var root = await tree.GetRootAsync(ct);
-            var project = solution.Projects
-                .FirstOrDefault(p => p.Documents.Any(d => d.FilePath == tree.FilePath));
-            if (project is null)
-                continue;
-
-            var compilation = await project.GetCompilationAsync(ct);
-            if (compilation is null)
-                continue;
-
-            var semanticModel = compilation.GetSemanticModel(tree);
-            var classNode = root.FindNode(location.SourceSpan);
-
-            var memberAccesses = classNode.DescendantNodes()
+            var classNode = await declRef.GetSyntaxAsync(ct);
+            var candidates = classNode.DescendantNodes()
                 .OfType<MemberAccessExpressionSyntax>()
-                .Where(ma =>
-                {
-                    // _dbContext.Xxx
-                    if (ma.Expression is IdentifierNameSyntax id && dbContextNames.Contains(id.Identifier.Text))
-                        return true;
-                    // this._dbContext.Xxx
-                    if (ma.Expression is MemberAccessExpressionSyntax inner &&
-                        inner.Expression is ThisExpressionSyntax &&
-                        dbContextNames.Contains(inner.Name.Identifier.Text))
-                        return true;
-                    return false;
-                });
+                .Where(ma => memberNames is null || ma.Name.Identifier.Text == "Set" || memberNames.Contains(ma.Name.Identifier.Text))
+                .ToList();
+            if (candidates.Count == 0) continue;
+            if (solution.GetDocument(classNode.SyntaxTree) is not { } document) continue;
+            if (await document.GetSemanticModelAsync(ct) is not { } semanticModel) continue;
 
-            foreach (var access in memberAccesses)
+            foreach (var access in candidates)
             {
-                var symbolInfo = semanticModel.GetSymbolInfo(access);
-                var memberSymbol = symbolInfo.Symbol;
-                if (memberSymbol is IPropertySymbol prop && IsDbSetType(prop.Type))
+                if (semanticModel.GetTypeInfo(access.Expression, ct).Type is not { } receiver || !IsDbContextType(receiver))
+                    continue;
+                var dbSetName = semanticModel.GetSymbolInfo(access, ct).Symbol switch
                 {
-                    var loc = access.GetLocation();
-                    var lineSpan = loc.GetLineSpan();
-                    var text = loc.SourceTree!.GetText();
-                    var sourceLine = text.Lines[lineSpan.StartLinePosition.Line].ToString().Trim();
-                    results.Add((prop.Name, loc, sourceLine));
-                }
+                    IPropertySymbol prop when IsDbSetType(prop.Type) => prop.Name,
+                    IMethodSymbol { Name: "Set", TypeArguments: [var entity] } => DbSetPropertyFor(receiver, entity),
+                    _ => null
+                };
+                if (dbSetName is null) continue;
+
+                var loc = access.GetLocation();
+                var lineSpan = loc.GetLineSpan();
+                var text = loc.SourceTree!.GetText();
+                var sourceLine = text.Lines[lineSpan.StartLinePosition.Line].ToString().Trim();
+                results.Add((dbSetName, loc, sourceLine));
             }
         }
 
         return results;
+    }
+
+    /// <summary>The name of the context's <c>DbSet&lt;entity&gt;</c> property, searching base contexts too; null when it declares none.</summary>
+    private static string? DbSetPropertyFor(ITypeSymbol context, ITypeSymbol entity)
+    {
+        for (var t = context; t is not null; t = t.BaseType)
+            foreach (var prop in t.GetMembers().OfType<IPropertySymbol>())
+                if (IsDbSetType(prop.Type) && prop.Type is INamedTypeSymbol { TypeArguments: [var set] }
+                    && SymbolEqualityComparer.Default.Equals(set, entity))
+                    return prop.Name;
+        return null;
     }
 
     /// <summary>

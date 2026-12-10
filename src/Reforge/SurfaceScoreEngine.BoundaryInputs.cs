@@ -120,12 +120,15 @@ public sealed partial class SurfaceScoreEngine
                 var root = await tree.GetRootAsync(ct);
                 var model = compilation.GetSemanticModel(tree);
 
+                var counted = new HashSet<SyntaxNode>();
                 foreach (var inv in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
                 {
                     if (inv.ArgumentList is null) continue;
                     foreach (var arg in inv.ArgumentList.Arguments)
                     {
-                        if (arg.Expression is not BaseObjectCreationExpressionSyntax oc) continue;
+                        // Constructed in the argument, or into a local the argument passes on: one
+                        // line apart, it is the same construction at the same call site.
+                        if (ConstructionPassed(arg.Expression, model, ct) is not { } oc || !counted.Add(oc)) continue;
                         if (model.GetTypeInfo(oc, ct).Type is not INamedTypeSymbol t) continue;
                         if (!BoundaryInput.IsBoundaryName(t.Name)) continue;
                         // The rule charges for the construction SHAPE, so the constructor is what
@@ -155,6 +158,18 @@ public sealed partial class SurfaceScoreEngine
                 $"{c.Type.Name} constructed inline at {sites} call site(s)");
         }
     }
+
+    private static BaseObjectCreationExpressionSyntax? ConstructionPassed(ExpressionSyntax argument, SemanticModel model, CancellationToken ct)
+        => argument switch
+        {
+            BaseObjectCreationExpressionSyntax oc => oc,
+            IdentifierNameSyntax id when model.GetSymbolInfo(id, ct).Symbol is ILocalSymbol local
+                => local.DeclaringSyntaxReferences.Select(r => r.GetSyntax(ct))
+                    .OfType<VariableDeclaratorSyntax>()
+                    .Select(v => v.Initializer?.Value as BaseObjectCreationExpressionSyntax)
+                    .FirstOrDefault(),
+            _ => null
+        };
 
     private static string StripAsyncName(string name)
         => name.EndsWith("Async", StringComparison.Ordinal) && name.Length > 5 ? name[..^5] : name;
