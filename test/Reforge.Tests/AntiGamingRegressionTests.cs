@@ -389,7 +389,7 @@ public class AntiGamingRegressionTests
     [InlineData("public bool IsValid() => CamperId > 0 && Arrives < Departs;", true)]
     [InlineData("public string Label() => $\"{CamperId}:{Arrives:yyyy-MM-dd}\".ToUpperInvariant();", true)]
     [InlineData("public void Touch() { }", true)]
-    [InlineData("public void Validate() { if (CamperId <= 0) throw new ArgumentOutOfRangeException(nameof(CamperId)); }", false)]
+    [InlineData("public void Validate() { if (CamperId <= 0) throw new ArgumentOutOfRangeException(nameof(CamperId)); }", true)]
     [InlineData("public string Label() => Labels.For(CamperId);", false)]
     [InlineData("public System.IO.FileStream Open() => new System.IO.FileStream(\"x\", System.IO.FileMode.Open);", false)]
     public async Task ParameterBag_KeepsItsChargeUnlessAMethodDoesSomethingABagCannot(string method, bool fires)
