@@ -43,7 +43,7 @@ public class AntiGamingRegressionTests
         var report = await AdhocProjects.ScoreAsync(shared, consumer);
 
         Assert.Contains(report.Entries("actionDispatcher"),
-            e => e.Symbol == "Dispatch" && e.Detail.Contains("ConsumerService.Dispatch"));
+            e => e.Symbol == "Dispatch" && e.Detail is not null && e.Detail.Contains("ConsumerService.Dispatch"));
     }
 
     [Fact]
