@@ -66,6 +66,12 @@ public sealed partial class SurfaceScoreEngine
             }
         }
 
+        var production = new Lazy<IReadOnlyList<Compilation>>(() => classified
+            .Select(x => (x.Type.ContainingAssembly as ISourceAssemblySymbol)?.Compilation)
+            .OfType<Compilation>()
+            .Distinct()
+            .ToList());
+
         foreach (var u in usage.Values)
         {
             if (!typesByDisplay.TryGetValue(SolutionClassifier.TypeKey(u.Type), out var c)) continue;
@@ -86,7 +92,7 @@ public sealed partial class SurfaceScoreEngine
             int ctorParams = BoundaryInput.WidestCtorParamCount(t);
             int members = Math.Max(ctorParams, dataMembers);
             if (bagW != 0 && (ctorParams >= 4 || dataMembers >= 4)
-                && !BoundaryInput.HasBehavior(t) && BoundaryInput.CtorIsDirectAssignment(t, ct)
+                && !BoundaryInput.HasBehavior(t, m => IsInvoked(m, production.Value)) && BoundaryInput.CtorIsDirectAssignment(t, ct)
                 && u.MinBusinessParams <= 2)
             {
                 int basePts = 12 + 2 * Math.Max(0, members - 4) + (u.Families.Count == 1 ? 8 : 0);
@@ -94,6 +100,31 @@ public sealed partial class SurfaceScoreEngine
                     $"{t.Name} ({members} members, no behavior; used by {string.Join("/", u.Families)})");
             }
         }
+    }
+
+    /// <summary>Whether any production code invokes <paramref name="method"/>.</summary>
+    private static bool IsInvoked(IMethodSymbol method, IReadOnlyList<Compilation> production)
+    {
+        var key = MethodBehaviourMap.Key(method);
+        foreach (var compilation in production)
+            foreach (var tree in compilation.SyntaxTrees)
+            {
+                SemanticModel? model = null;
+                foreach (var inv in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+                {
+                    var name = inv.Expression switch
+                    {
+                        MemberAccessExpressionSyntax ma => ma.Name.Identifier.Text,
+                        MemberBindingExpressionSyntax mb => mb.Name.Identifier.Text,
+                        SimpleNameSyntax simple => simple.Identifier.Text,
+                        _ => null
+                    };
+                    if (name != method.Name) continue;
+                    model ??= compilation.GetSemanticModel(tree);
+                    if (model.GetSymbolInfo(inv).Symbol is IMethodSymbol called && MethodBehaviourMap.Key(called) == key) return true;
+                }
+            }
+        return false;
     }
 
     /// <summary>

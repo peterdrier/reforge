@@ -107,7 +107,7 @@ public static class SurfaceScoreBaseline
     /// Written at the JSON root as <c>scoringVersion</c>. Raised when a rule changes what it
     /// measures, so totals from two versions do not compare. A baseline without the key is version 1.
     /// </summary>
-    public const int ScoringVersion = 5;
+    public const int ScoringVersion = 6;
 
     /// <summary>
     /// Why a baseline's totals cannot be compared with this run's, or null when they can: it was

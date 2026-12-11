@@ -180,7 +180,9 @@ public static class SkillCommand
           //     on the injected dep also exists on the read interface)
           //
           // Signature shape (per method):
-          //   methodParameterOverflow (1, per param beyond 2), booleanParameter (3),
+          //   methodParameterOverflow (1, per param beyond 2),
+          //   booleanParameter (3 per bool or two-value enum; one that steers a write pays
+          //     "booleanParameterWritePoints", a top-level setting, default 20),
           //   tupleReturn (4), optionsBag (8), oneImplementationInterface (12)
           "weights": {
             "crossSectionRepository": 25,

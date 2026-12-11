@@ -106,6 +106,15 @@ public sealed class SurfaceScoreConfig
     public double ComplexityTaxExponent { get; set; } = 1.5;
 
     /// <summary>
+    /// What <c>booleanParameter</c> charges for a flag (a bool or a two-value enum) that steers a
+    /// public write, in place of the rule's weight. Such a method is two operations behind one
+    /// signature, so the charge has to exceed what publishing the second one costs
+    /// (<c>exportedWriteMethod</c> plus two <c>methodCount</c>), or splitting it never pays. A flag
+    /// on a read, or one a write only stores, pays the weight.
+    /// </summary>
+    public int BooleanParameterWritePoints { get; set; } = 20;
+
+    /// <summary>
     /// Depth factor on <c>methodComplexity</c>, in percent per level: a declaration <c>d</c> calls
     /// away from the nearest entry point pays <c>(1 + d·pct/100)</c>. An entry point is a declaration
     /// nothing in the corpus reaches, decided by the call graph and never by accessibility, so

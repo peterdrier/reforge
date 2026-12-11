@@ -60,9 +60,11 @@ public static class BoundaryInput
     /// Compiler-synthesized record members (Equals/GetHashCode/ToString/Deconstruct/Clone/PrintMembers)
     /// are implicitly declared and don't count; a hand-written <c>Validate()</c> does. A check or
     /// formatter over the bag's own values (<c>IsValid() =&gt; Id &gt; 0</c>), or an empty method, adds
-    /// no state, no collaborator and no effect, so the type is still the same bag of values.
+    /// no state, no collaborator and no effect, so the type is still the same bag of values. So
+    /// does a guard nothing calls: a <c>Validate()</c> that only checks and throws is an invariant
+    /// once production code invokes it (<paramref name="isCalled"/>) and decoration until then.
     /// </summary>
-    public static bool HasBehavior(INamedTypeSymbol type)
+    public static bool HasBehavior(INamedTypeSymbol type, Func<IMethodSymbol, bool> isCalled)
     {
         foreach (var m in type.GetMembers().OfType<IMethodSymbol>())
         {
@@ -72,9 +74,20 @@ public static class BoundaryInput
             // ToString, Equals and GetHashCode are every object's: overriding one gives a bag no behaviour.
             if (OverridesObjectMember(m)) continue;
             if (IsInert(m, type, new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default))) continue;
+            if (IsGuardOnly(m) && !isCalled(m)) continue;
             return true;
         }
         return false;
+    }
+
+    /// <summary>Whether the method's whole body is guard clauses (see <see cref="MethodBehaviourAnalyzer.IsPureGuard"/>).</summary>
+    private static bool IsGuardOnly(IMethodSymbol m)
+    {
+        if (m.DeclaringSyntaxReferences is not [var reference] || reference.GetSyntax() is not MethodDeclarationSyntax syntax) return false;
+        if ((m.ContainingAssembly as ISourceAssemblySymbol)?.Compilation is not { } compilation
+            || !compilation.ContainsSyntaxTree(syntax.SyntaxTree))
+            return false;
+        return MethodBehaviourAnalyzer.IsPureGuard(syntax, compilation.GetSemanticModel(syntax.SyntaxTree));
     }
 
     /// <summary>Namespaces whose value-returning methods compute rather than act.</summary>
