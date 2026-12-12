@@ -15,8 +15,8 @@ public static class StopCommand
             var solutionPath = parseResult.GetValue(solutionOption);
             var args = solutionPath is null ? Array.Empty<string>() : new[] { "--solution", solutionPath };
 
-            var portFile = ServerClient.FindPortFile(args);
-            if (portFile is null)
+            var advertisement = ServerClient.FindPortAdvertisement(args);
+            if (advertisement is null)
             {
                 Console.WriteLine("No running server found.");
                 return;
@@ -26,18 +26,10 @@ public static class StopCommand
             // "just a port number" one a pre-v1 server leaves behind. Stopping a server must work
             // across versions even when relaying to it would not — otherwise the fix for a
             // version mismatch ("run reforge stop") would itself need a matching build.
-            var endpoint = ServerClient.ParsePortFile(await File.ReadAllTextAsync(portFile, cancellationToken));
+            var endpoint = advertisement.Endpoint;
             if (endpoint is null)
             {
-                TryDelete(portFile);
-                Console.WriteLine("Removed stale port file (invalid contents).");
-                return;
-            }
-
-            if (endpoint.Workspace is { } served &&
-                !WorkspaceIdentity.PathComparer.Equals(served.Path, WorkspaceIdentity.Resolve(solutionPath).Path))
-            {
-                Console.WriteLine("No running server found for the requested solution.");
+                ReportStaleAdvertisement(advertisement, "invalid contents");
                 return;
             }
 
@@ -50,26 +42,34 @@ public static class StopCommand
                 using var writer = new StreamWriter(stream) { AutoFlush = true };
                 using var reader = new StreamReader(stream);
 
-                // A bare line, not a framed request: every server version answers it.
-                await writer.WriteLineAsync(ServerClient.ShutdownRequest);
+                var request = endpoint.Instance is { } instance
+                    ? ServerClient.ScopedShutdownRequest(instance)
+                    : ServerClient.ShutdownRequest;
+                await writer.WriteLineAsync(request);
                 client.Client.Shutdown(SocketShutdown.Send);
-                await reader.ReadToEndAsync(cancellationToken);
+                var response = await reader.ReadToEndAsync(cancellationToken);
+                if (endpoint.Instance is not null &&
+                    !response.TrimEnd().EndsWith(ServerClient.ShutdownAcknowledgement, StringComparison.Ordinal))
+                {
+                    ReportStaleAdvertisement(advertisement, "server instance no longer matches");
+                    return;
+                }
 
                 Console.WriteLine("Server stopped.");
             }
-            catch
+            catch (Exception ex) when (ex is IOException or SocketException)
             {
-                // Server unreachable — it was hard-killed and left a stale port file.
-                TryDelete(portFile);
-                Console.WriteLine("Removed stale port file (server not responding).");
+                ReportStaleAdvertisement(advertisement, "server not responding");
             }
         });
 
         return command;
     }
 
-    private static void TryDelete(string path)
+    private static void ReportStaleAdvertisement(ServerClient.PortAdvertisement advertisement, string reason)
     {
-        try { File.Delete(path); } catch { }
+        Console.WriteLine(ServerClient.TryRemoveStaleAdvertisement(advertisement)
+            ? $"Removed stale port file ({reason})."
+            : $"Could not stop the server ({reason}).");
     }
 }

@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Reforge;
 
 internal sealed record WorkspaceIdentity(string Path, string Configuration)
@@ -16,6 +19,13 @@ internal sealed record WorkspaceIdentity(string Path, string Configuration)
 
     internal bool Matches(WorkspaceIdentity? other) => other is not null &&
         PathComparer.Equals(Path, other.Path) && StringComparer.Ordinal.Equals(Configuration, other.Configuration);
+
+    internal string EndpointKey()
+    {
+        var path = OperatingSystem.IsWindows() ? Path.ToUpperInvariant() : Path;
+        var bytes = Encoding.UTF8.GetBytes(path + '\0' + Configuration);
+        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    }
 
     private static string FindSolutionFile(string workingDirectory)
     {

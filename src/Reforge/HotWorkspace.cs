@@ -16,6 +16,7 @@ internal sealed class HotWorkspace : IAsyncDisposable
     private readonly Task _reloadLoop;
     private WorkspaceSnapshot _snapshot;
     private Dictionary<string, FileStamp> _knownFiles;
+    private Dictionary<string, FileStamp>? _failedFiles;
     private string? _reloadFailure;
     private long _changeVersion;
 
@@ -58,7 +59,7 @@ internal sealed class HotWorkspace : IAsyncDisposable
         await _gate.WaitAsync(ct);
         try
         {
-            await RefreshAsync(ct, retryFailure: true);
+            await RefreshAsync(ct);
             if (_reloadFailure is not null)
                 throw new InvalidOperationException($"Workspace reload failed: {_reloadFailure}");
             return new Lease(_snapshot, _gate);
@@ -94,23 +95,28 @@ internal sealed class HotWorkspace : IAsyncDisposable
         }
     }
 
-    private async Task RefreshAsync(CancellationToken ct, bool retryFailure = false)
+    private async Task RefreshAsync(CancellationToken ct)
     {
         var paths = new HashSet<string>(WorkspaceIdentity.PathComparer);
         while (_changes.Reader.TryRead(out var path))
             paths.Add(path);
 
+        var observed = _failedFiles ?? _knownFiles;
+        var before = new Dictionary<string, FileStamp>(observed, WorkspaceIdentity.PathComparer);
         try
         {
             // Watcher callbacks can arrive after a request sent immediately following a save.
             // Check known files at dispatch, including both the filter and parent manifest.
-            var before = _knownFiles.Keys.ToDictionary(file => file, FileStamp.Read, WorkspaceIdentity.PathComparer);
-            foreach (var (file, stamp) in before)
-                if (_knownFiles[file] != stamp)
+            foreach (var (file, prior) in observed)
+            {
+                var stamp = FileStamp.Read(file);
+                before[file] = stamp;
+                if (prior != stamp)
                     paths.Add(file);
+            }
 
-            if (paths.Count == 0 && !(retryFailure && _reloadFailure is not null)) return;
-            _knownFiles = before;
+            if (paths.Count == 0) return;
+            ct.ThrowIfCancellationRequested();
             var sw = Stopwatch.StartNew();
             var update = _reloadFailure is null
                 ? await IncrementalWorkspaceUpdater.ApplyAsync(_snapshot.Solution, paths, ct)
@@ -118,53 +124,95 @@ internal sealed class HotWorkspace : IAsyncDisposable
 
             if (update.Solution is not null)
             {
-                if (update.FilesApplied == 0) return;
-                _snapshot = _snapshot.WithSolution(update.Solution);
-                _log.WriteLine($"Workspace incrementally updated ({update.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
+                var snapshot = _snapshot.WithSolution(update.Solution);
+                Commit(snapshot, ReadUpdatedStamps(snapshot, before), ct);
+                if (update.FilesApplied > 0)
+                    _log.WriteLine($"Workspace incrementally updated ({update.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
             }
             else
             {
                 _log.WriteLine($"File changes need a full reload ({update.FullReloadReason}); reloading workspace...");
-                await ReloadAsync(ct);
+                await ReloadAsync(before, ct);
                 _log.WriteLine($"Workspace reloaded in {sw.ElapsedMilliseconds}ms");
             }
-
-            // Retain the stamps measured before refresh for files that may have changed during it.
-            _knownFiles = KnownFiles(_snapshot).Distinct(WorkspaceIdentity.PathComparer)
-                .ToDictionary(file => file, file => before.TryGetValue(file, out var stamp) ? stamp : FileStamp.Read(file),
-                    WorkspaceIdentity.PathComparer);
-            _reloadFailure = null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            foreach (var path in paths)
+                EnqueueChange(path);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A bad save should not cause every request to repeat the same failed open.
+            _failedFiles = before;
             _reloadFailure = ex.Message;
             _log.WriteLine($"Reload failed: {ex.Message}");
         }
     }
 
-    private async Task ReloadAsync(CancellationToken ct)
+    private async Task ReloadAsync(Dictionary<string, FileStamp> before, CancellationToken ct)
     {
         var loaded = await WorkspaceHelper.LoadAsync(Identity, _log, ct);
+        FileSystemWatcher[]? watchers = null;
         try
         {
-            var health = BuildInspector.InspectLoad(loaded.Solution);
-            if (health.Failures > 0 || health.Loaded != health.Total)
-                throw new InvalidOperationException(health.Messages.FirstOrDefault()
-                    ?? $"Only {health.Loaded} of {health.Total} listed C# projects loaded.");
+            var stamps = ReadUpdatedStamps(loaded, before);
+            // Also notice a repair to a newly listed project, even outside our current watch roots.
+            foreach (var (file, stamp) in stamps)
+                before.TryAdd(file, stamp);
 
-            var watchers = StartWatchers(loaded);
-            foreach (var watcher in _watchers)
-                watcher.Dispose();
+            var health = BuildInspector.InspectLoad(loaded.Solution);
+            var previous = BuildInspector.InspectLoad(_snapshot.Solution);
+            var newFailure = health.Messages.Except(previous.Messages, StringComparer.Ordinal).FirstOrDefault();
+            var newMissing = MissingProjects(loaded)
+                .Except(MissingProjects(_snapshot), WorkspaceIdentity.PathComparer).FirstOrDefault();
+            if (newFailure is not null || newMissing is not null)
+                throw new InvalidOperationException(newFailure
+                    ?? $"A listed C# project could not be loaded: {newMissing}");
+
+            watchers = StartWatchers(loaded);
+            var oldSnapshot = _snapshot;
+            var oldWatchers = _watchers;
+            Commit(loaded, stamps, ct);
             _watchers = watchers;
-            _snapshot.Solution.Workspace.Dispose();
-            _snapshot = loaded;
+            watchers = null;
+            foreach (var watcher in oldWatchers)
+                watcher.Dispose();
+            oldSnapshot.Solution.Workspace.Dispose();
         }
-        catch
+        finally
         {
-            loaded.Solution.Workspace.Dispose();
-            throw;
+            if (watchers is not null)
+                foreach (var watcher in watchers)
+                    watcher.Dispose();
+            if (!ReferenceEquals(_snapshot, loaded))
+                loaded.Solution.Workspace.Dispose();
         }
     }
+
+    private void Commit(WorkspaceSnapshot snapshot, Dictionary<string, FileStamp> stamps, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        _snapshot = snapshot;
+        _knownFiles = stamps;
+        _failedFiles = null;
+        _reloadFailure = null;
+    }
+
+    private static IEnumerable<string> MissingProjects(WorkspaceSnapshot snapshot) =>
+        snapshot.ListedProjects.IsDefault
+            ? []
+            : snapshot.ListedProjects.Except(
+                snapshot.Solution.Projects.Select(project => project.FilePath).OfType<string>().Select(Path.GetFullPath),
+                WorkspaceIdentity.PathComparer);
+
+    // Keep stamps measured before the refresh so that changes during it remain detectable.
+    private static Dictionary<string, FileStamp> ReadUpdatedStamps(
+        WorkspaceSnapshot snapshot, Dictionary<string, FileStamp> before)
+        => KnownFiles(snapshot).Distinct(WorkspaceIdentity.PathComparer).ToDictionary(
+            file => file, file => before.TryGetValue(file, out var stamp) ? stamp : FileStamp.Read(file),
+            WorkspaceIdentity.PathComparer);
 
     private readonly record struct FileStamp(long Length, DateTime WriteTime, DateTime CreationTime)
     {
@@ -184,29 +232,26 @@ internal sealed class HotWorkspace : IAsyncDisposable
         yield return snapshot.Identity.Path;
         if (snapshot.Solution.FilePath is { } parent)
             yield return parent;
-        if (!snapshot.ListedProjects.IsDefault)
-            foreach (var project in snapshot.ListedProjects)
-                yield return project;
-
-        foreach (var project in snapshot.Solution.Projects)
+        foreach (var path in ProjectPaths(snapshot).Distinct(WorkspaceIdentity.PathComparer))
         {
-            if (project.FilePath is { } projectPath)
-            {
-                yield return projectPath;
-                for (var dir = new DirectoryInfo(Path.GetDirectoryName(projectPath)!); dir is not null; dir = dir.Parent)
-                    foreach (var name in IncrementalWorkspaceUpdater.BuildInputNames)
-                        yield return Path.Combine(dir.FullName, name);
-            }
-
-            foreach (var document in project.Documents)
-                if (document.FilePath is { } file && Path.IsPathFullyQualified(file))
-                    yield return file;
+            yield return path;
+            for (var dir = new DirectoryInfo(Path.GetDirectoryName(path)!); dir is not null; dir = dir.Parent)
+                foreach (var name in IncrementalWorkspaceUpdater.BuildInputNames)
+                    yield return Path.Combine(dir.FullName, name);
         }
+
+        foreach (var document in snapshot.Solution.Projects.SelectMany(project => project.Documents))
+            if (document.FilePath is { } file && Path.IsPathFullyQualified(file))
+                yield return file;
     }
+
+    private static IEnumerable<string> ProjectPaths(WorkspaceSnapshot snapshot) =>
+        snapshot.Solution.Projects.Select(project => project.FilePath).OfType<string>()
+            .Concat(snapshot.ListedProjects.IsDefault ? [] : snapshot.ListedProjects);
 
     private FileSystemWatcher[] StartWatchers(WorkspaceSnapshot snapshot)
     {
-        var directories = snapshot.Solution.Projects.Select(p => p.FilePath)
+        var directories = ProjectPaths(snapshot)
             .Append(snapshot.Identity.Path).Append(snapshot.Solution.FilePath)
             .OfType<string>().Select(path => Path.GetDirectoryName(path)!)
             .Where(Directory.Exists).Distinct(WorkspaceIdentity.PathComparer)

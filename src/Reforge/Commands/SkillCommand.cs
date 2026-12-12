@@ -293,13 +293,13 @@ public static class SkillCommand
         The server loads the workspace once. Queries reuse it only when the requested solution
         or filter and build configuration match. Pending edits refresh before each request.
 
-        The server writes a `.reforge-port` file in the solution directory. Commands find it
+        Each solution or filter and configuration gets its own endpoint under `.reforge-ports/`. Commands find it
         automatically via the `--solution` path or by searching upward from the working directory.
         The server auto-reloads when source files change on disk, so you don't need to restart
         it after edits.
 
-        Stop the server with `reforge stop` (or Ctrl+C). If the server was hard-killed and left
-        a stale `.reforge-port` file behind, `reforge stop` removes it. The server also
+        Stop the server with `reforge stop` (or Ctrl+C), using the same `--solution` and
+        `REFORGE_CONFIGURATION`. The stop command removes stale endpoints. The server also
         auto-shuts-down after 5 minutes of query inactivity to free memory; tune with
         `reforge serve --idle-timeout <minutes>` (0 disables).
 

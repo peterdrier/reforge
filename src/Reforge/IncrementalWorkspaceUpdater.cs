@@ -55,14 +55,21 @@ internal static class IncrementalWorkspaceUpdater
     }
 
     /// <summary>
-    /// Whether a path is, or sits under, a <c>bin</c> or <c>obj</c> folder below <paramref name="root"/>
-    /// — build output, never a source edit. Measured from the root so a solution that itself lives
-    /// under some <c>bin</c> folder still gets watched.
+    /// Ignore build output, Git metadata and nested worktrees. Measure from the watch root
+    /// so opening a solution inside a worktree still watches its own files.
     /// </summary>
-    internal static bool IsIgnored(string root, string path) =>
-        Path.GetRelativePath(root, path)
-            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase) || s.Equals("obj", StringComparison.OrdinalIgnoreCase));
+    internal static bool IsIgnored(string root, string path)
+    {
+        var parts = Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (parts[i].Equals("bin", StringComparison.OrdinalIgnoreCase) || parts[i].Equals("obj", StringComparison.OrdinalIgnoreCase)
+                || parts[i].Equals(".git", PathComparison) || parts[i].Equals(".worktrees", PathComparison)
+                || (i > 0 && parts[i - 1].Equals(".claude", PathComparison) && parts[i].Equals("worktrees", PathComparison)))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Reconciles <paramref name="solution"/> with the current disk state of every changed path.
@@ -102,9 +109,8 @@ internal static class IncrementalWorkspaceUpdater
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
-            if (IsIgnored(root, file)) continue;
-
             var ids = solution.GetDocumentIdsWithFilePath(file);
+            if (ids.IsEmpty && IsIgnored(root, file)) continue;
             if (ids.Any(id => solution.GetDocument(id) is null))
                 return Result.FullReload($"{Path.GetFileName(file)} is not a regular source document");
 

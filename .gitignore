@@ -4,5 +4,6 @@ obj/
 *.user
 nupkg/
 .reforge-port
+.reforge-ports/
 local/
 .claude/worktrees/

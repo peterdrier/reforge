@@ -16,18 +16,18 @@ internal sealed class HotServerProcess : IAsyncDisposable
 {
     private readonly Process _process;
     private readonly List<string> _log = new();
-    private readonly string _copyRoot;
+    private readonly string? _copyRoot;
 
     public string SolutionPath { get; }
     public string PortFile { get; }
     public int Port { get; private set; }
 
-    private HotServerProcess(Process process, string copyRoot, string solutionPath)
+    private HotServerProcess(Process process, string? copyRoot, WorkspaceIdentity identity)
     {
         _process = process;
         _copyRoot = copyRoot;
-        SolutionPath = solutionPath;
-        PortFile = Path.Combine(Path.GetDirectoryName(solutionPath)!, ".reforge-port");
+        SolutionPath = identity.Path;
+        PortFile = ServerClient.PortFilePath(identity);
     }
 
     /// <summary>Copies <paramref name="sourceDir"/> to a fresh temp folder and serves the solution in it.</summary>
@@ -35,26 +35,19 @@ internal sealed class HotServerProcess : IAsyncDisposable
     {
         var copyRoot = Directory.CreateTempSubdirectory("reforge-hot-").FullName;
         CopyTree(sourceDir, copyRoot);
-        var solutionPath = Path.Combine(copyRoot, solutionFileName);
+        return await StartInDirectoryAsync(copyRoot, solutionFileName, ownsDirectory: true);
+    }
+
+    public static async Task<HotServerProcess> StartInDirectoryAsync(
+        string directory, string solutionFileName, bool ownsDirectory = false)
+    {
+        var identity = WorkspaceIdentity.Resolve(Path.Combine(directory, solutionFileName));
 
         // The Reforge.dll beside this test assembly is byte-identical to the one loaded here, so the
         // server advertises this process's build identity and the client's version gate admits it.
-        var psi = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
-        {
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = copyRoot
-        };
-        foreach (var arg in new[]
-                 {
-                     typeof(ServerClient).Assembly.Location, "serve", "--solution", solutionPath,
-                     "--port", "0", "--idle-timeout", "5"
-                 })
-            psi.ArgumentList.Add(arg);
+        var psi = CreateStartInfo(directory, "serve", "--solution", identity.Path, "--port", "0", "--idle-timeout", "5");
 
-        var server = new HotServerProcess(new Process { StartInfo = psi }, copyRoot, solutionPath);
+        var server = new HotServerProcess(new Process { StartInfo = psi }, ownsDirectory ? directory : null, identity);
         server._process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is not null)
@@ -77,12 +70,28 @@ internal sealed class HotServerProcess : IAsyncDisposable
         return server;
     }
 
+    public static ProcessStartInfo CreateStartInfo(string directory, params string[] args)
+    {
+        var psi = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = directory
+        };
+        psi.ArgumentList.Add(typeof(ServerClient).Assembly.Location);
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+        return psi;
+    }
+
     private static void CopyTree(string source, string destination)
     {
         foreach (var dir in Directory.EnumerateDirectories(source))
         {
             var name = Path.GetFileName(dir);
-            if (name is "bin" or "obj") continue;
+            if (name is "bin" or "obj" or ".reforge-ports") continue;
             CopyTree(dir, Directory.CreateDirectory(Path.Combine(destination, name)).FullName);
         }
         foreach (var file in Directory.EnumerateFiles(source))
@@ -220,8 +229,11 @@ internal sealed class HotServerProcess : IAsyncDisposable
         finally
         {
             _process.Dispose();
-            try { Directory.Delete(_copyRoot, recursive: true); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            if (_copyRoot is not null)
+            {
+                try { Directory.Delete(_copyRoot, recursive: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 }
@@ -536,6 +548,135 @@ public class HotServerReloadTests
         var after = await server.RelayAsync("members", "Greeter");
         Assert.Equal(0, after.ExitCode);
         Assert.Contains("Hello", after.Stdout, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InitiallyMissingProject_AllowsReloadUntilAnotherProjectGoesMissing()
+    {
+        var source = CreateMiniSolution();
+        try
+        {
+            var manifest = Path.Combine(source, "Mini.slnx");
+            File.WriteAllText(manifest,
+                """<Solution><Project Path="Lib/Lib.csproj" /><Project Path="Extra/Extra.csproj" /></Solution>""");
+            await using var server = await HotServerProcess.StartAsync(source, "Mini.slnx");
+            var root = Path.GetDirectoryName(server.SolutionPath)!;
+            var lib = Path.Combine(root, "Lib", "Lib.csproj");
+            var extra = Path.Combine(root, "Extra", "Extra.csproj");
+            var project = File.ReadAllText(lib);
+
+            var initial = await server.RelayAsync("members", "Greeter");
+            Assert.True(initial.ExitCode == 0, initial.Stderr);
+            Assert.Contains("Hello", initial.Stdout, StringComparison.Ordinal);
+
+            var mark = server.LogLineCount;
+            HotServerProcess.WriteAtomically(lib, project + "\n");
+            await server.WaitForLogAsync(mark, IsFullReload);
+            var afterReload = await server.RelayAsync("members", "Greeter");
+            Assert.True(afterReload.ExitCode == 0, afterReload.Stderr);
+            Assert.Contains("Hello", afterReload.Stdout, StringComparison.Ordinal);
+
+            File.Delete(lib);
+            Directory.CreateDirectory(Path.GetDirectoryName(extra)!);
+            HotServerProcess.WriteAtomically(extra, project);
+            var failed = await server.RelayAsync("members", "Greeter");
+            Assert.Equal(1, failed.ExitCode);
+            Assert.Contains("Workspace reload failed", failed.Stderr, StringComparison.Ordinal);
+            Assert.Contains("Lib.csproj", failed.Stderr, StringComparison.Ordinal);
+
+            HotServerProcess.WriteAtomically(lib, project);
+            var recovered = await server.RelayAsync("members", "Greeter");
+            Assert.True(recovered.ExitCode == 0, recovered.Stderr);
+            Assert.Contains("Hello", recovered.Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(source, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SameFolderServers_DiscoverAndStopEachSolutionAndConfigurationIndependently()
+    {
+        var source = CreateMiniSolution();
+        var originalConfiguration = Environment.GetEnvironmentVariable("REFORGE_CONFIGURATION");
+        try
+        {
+            File.Copy(Path.Combine(source, "Mini.slnx"), Path.Combine(source, "Other.slnx"));
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", "Debug");
+            await using var first = await HotServerProcess.StartInDirectoryAsync(source, "Mini.slnx");
+            await using var sibling = await HotServerProcess.StartInDirectoryAsync(source, "Other.slnx");
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", "Release");
+            await using var otherConfiguration = await HotServerProcess.StartInDirectoryAsync(source, "Mini.slnx");
+
+            Assert.Equal(3, new[] { first.Port, sibling.Port, otherConfiguration.Port }.Distinct().Count());
+            Assert.Equal(otherConfiguration.Port, ServerClient.FindServerEndpoint(["--solution", first.SolutionPath])?.Port);
+            Assert.Null(ServerClient.FindServerEndpoint(["--solution", sibling.SolutionPath]));
+            Assert.Equal(0, (await otherConfiguration.RelayAsync("members", "Greeter")).ExitCode);
+
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", "Debug");
+            Assert.Equal(first.Port, ServerClient.FindServerEndpoint(["--solution", first.SolutionPath])?.Port);
+            Assert.Equal(sibling.Port, ServerClient.FindServerEndpoint(["--solution", sibling.SolutionPath])?.Port);
+
+            var duplicate = await RunCliAsync(source, "serve", "--solution", first.SolutionPath);
+            Assert.NotEqual(0, duplicate.ExitCode);
+            Assert.Contains("Could not reserve the hot server endpoint", duplicate.Stderr, StringComparison.Ordinal);
+            Assert.Equal(0, (await first.RelayAsync("members", "Greeter")).ExitCode);
+
+            // A stale endpoint can refer to a port which a different instance now owns.
+            var staleSolution = Path.Combine(source, "Stale.slnx");
+            File.Copy(first.SolutionPath, staleSolution);
+            var staleIdentity = WorkspaceIdentity.Resolve(staleSolution);
+            var stalePortFile = ServerClient.PortFilePath(staleIdentity);
+            File.WriteAllText(stalePortFile, ServerClient.FormatPortFile(first.Port, staleIdentity, Guid.NewGuid()));
+            var staleStop = await RunCliAsync(source, "stop", "--solution", staleSolution);
+            Assert.Contains("Removed stale port file", staleStop.Stdout, StringComparison.Ordinal);
+            Assert.False(File.Exists(stalePortFile));
+            Assert.Equal(0, (await first.RelayAsync("members", "Greeter")).ExitCode);
+
+            await StopAsync(first);
+            Assert.Equal(0, (await sibling.RelayAsync("members", "Greeter")).ExitCode);
+            await StopAsync(sibling);
+
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", "Release");
+            Assert.Equal(0, (await otherConfiguration.RelayAsync("members", "Greeter")).ExitCode);
+            await StopAsync(otherConfiguration);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", originalConfiguration);
+            Directory.Delete(source, recursive: true);
+        }
+
+        async Task StopAsync(HotServerProcess server)
+        {
+            var stopped = await RunCliAsync(source, "stop", "--solution", server.SolutionPath);
+            Assert.True(stopped.ExitCode == 0, stopped.Stderr);
+            Assert.Contains("Server stopped.", stopped.Stdout, StringComparison.Ordinal);
+            Assert.False(File.Exists(server.PortFile));
+            using var releasedLock = ServerClient.LockPortFile(server.PortFile);
+            Assert.Equal(0, await server.WaitForExitAsync());
+        }
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunCliAsync(string directory, params string[] args)
+    {
+        using var process = Process.Start(HotServerProcess.CreateStartInfo(directory, args))!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            return (process.ExitCode, await stdout, await stderr);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
     }
 
     [Fact]

@@ -41,6 +41,9 @@ public static class ServerClient
 
     /// <summary>Single-line request the <c>stop</c> command sends. Understood by every version.</summary>
     internal const string ShutdownRequest = "__shutdown__";
+    internal const string ShutdownAcknowledgement = "ok: shutting down";
+
+    internal static string ScopedShutdownRequest(Guid instance) => $"{ShutdownRequest} {instance:N}";
 
     /// <summary>
     /// A reachable server: its port, the protocol version it advertises (0 = predates the marker),
@@ -49,7 +52,10 @@ public static class ServerClient
     public sealed record ServerEndpoint(int Port, int Protocol, string Build = "")
     {
         internal WorkspaceIdentity? Workspace { get; init; }
+        internal Guid? Instance { get; init; }
     }
+
+    internal sealed record PortAdvertisement(string Path, string Contents, ServerEndpoint? Endpoint, bool Legacy);
 
     /// <summary>
     /// Which build of reforge this process is: the package version, plus the module's identifier so
@@ -102,7 +108,7 @@ public static class ServerClient
         if (identity is null)
             return null;
 
-        var endpoint = ReadEndpoint(PortFilePath(identity));
+        var endpoint = ReadPortAdvertisement(identity)?.Endpoint;
         if (endpoint is null)
             return null;
 
@@ -317,10 +323,11 @@ public static class ServerClient
     public static string FormatPortFile(int port)
         => $"{port}\nprotocol={ProtocolVersion}\nbuild={BuildIdentity}\n";
 
-    internal static string FormatPortFile(int port, WorkspaceIdentity workspace)
+    internal static string FormatPortFile(int port, WorkspaceIdentity workspace, Guid? instance = null)
         => FormatPortFile(port) +
            $"solution={System.Text.Json.JsonSerializer.Serialize(workspace.Path)}\n" +
-           $"configuration={System.Text.Json.JsonSerializer.Serialize(workspace.Configuration)}\n";
+           $"configuration={System.Text.Json.JsonSerializer.Serialize(workspace.Configuration)}\n" +
+           (instance is { } id ? $"instance={id:N}\n" : "");
 
     /// <summary>
     /// Reads a port file. Protocol is 0 and build is empty when those markers are absent — the shape
@@ -330,7 +337,7 @@ public static class ServerClient
     {
         var lines = content.Split('\n');
         if (lines.Length == 0) return null;
-        if (!int.TryParse(lines[0].Trim(), out var port)) return null;
+        if (!int.TryParse(lines[0].Trim(), out var port) || port is < 1 or > 65535) return null;
 
         const string protocolMarker = "protocol=";
         const string buildMarker = "build=";
@@ -339,6 +346,7 @@ public static class ServerClient
         string build = "";
         string? path = null;
         string? configuration = null;
+        Guid? instance = null;
         for (int i = 1; i < lines.Length; i++)
         {
             var line = lines[i].Trim();
@@ -351,11 +359,15 @@ public static class ServerClient
                 path = ReadPortFileString(line["solution=".Length..]);
             else if (line.StartsWith("configuration=", StringComparison.Ordinal))
                 configuration = ReadPortFileString(line["configuration=".Length..]);
+            else if (line.StartsWith("instance=", StringComparison.Ordinal)
+                && Guid.TryParseExact(line.AsSpan("instance=".Length), "N", out var id))
+                instance = id;
         }
 
         return new ServerEndpoint(port, protocol, build)
         {
-            Workspace = path is { Length: > 0 } && configuration is not null ? new(path, configuration) : null
+            Workspace = path is { Length: > 0 } && configuration is not null ? new(path, configuration) : null,
+            Instance = instance
         };
     }
 
@@ -365,38 +377,71 @@ public static class ServerClient
         catch (System.Text.Json.JsonException) { return null; }
     }
 
-    /// <summary>Resolves the running server's port and protocol from the .reforge-port file.</summary>
+    /// <summary>Resolves the running server's port and protocol for the requested workspace.</summary>
     public static ServerEndpoint? FindServerEndpoint(string[] args)
+        => FindPortAdvertisement(args)?.Endpoint;
+
+    internal static PortAdvertisement? FindPortAdvertisement(string[] args)
     {
         var identity = ResolveRequestedWorkspace(args, Directory.GetCurrentDirectory());
-        return identity is null ? null : ReadEndpoint(PortFilePath(identity));
+        return identity is null ? null : ReadPortAdvertisement(identity);
     }
 
-    private static ServerEndpoint? ReadEndpoint(string portFile)
+    private static PortAdvertisement? ReadPortAdvertisement(WorkspaceIdentity identity)
+        => ReadPortAdvertisement(PortFilePath(identity), identity, legacy: false)
+            ?? ReadPortAdvertisement(Path.Combine(Path.GetDirectoryName(identity.Path)!, ".reforge-port"), identity, legacy: true);
+
+    private static PortAdvertisement? ReadPortAdvertisement(string portFile, WorkspaceIdentity identity, bool legacy)
     {
         try
         {
-            return ParsePortFile(File.ReadAllText(portFile));
+            var contents = ReadPortFile(portFile);
+            var endpoint = ParsePortFile(contents);
+            if (endpoint?.Workspace is { } served && !identity.Matches(served))
+                return null;
+            if (!legacy && (endpoint?.Workspace is null || endpoint.Instance is null))
+                endpoint = null;
+            return new(portFile, contents, endpoint, legacy);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null; // unreadable port file — treat as no server
+            return null;
         }
     }
 
     /// <summary>
     /// Locates the port file beside the requested workspace.
     /// </summary>
-    public static string? FindPortFile(string[] args)
-    {
-        var identity = ResolveRequestedWorkspace(args, Directory.GetCurrentDirectory());
-        if (identity is null) return null;
-        var path = PortFilePath(identity);
-        return File.Exists(path) ? path : null;
-    }
+    public static string? FindPortFile(string[] args) => FindPortAdvertisement(args)?.Path;
 
     internal static string PortFilePath(WorkspaceIdentity workspace)
-        => Path.Combine(Path.GetDirectoryName(workspace.Path)!, ".reforge-port");
+        => Path.Combine(Path.GetDirectoryName(workspace.Path)!, ".reforge-ports", workspace.EndpointKey() + ".port");
+
+    internal static FileStream LockPortFile(string portFile)
+        => File.Open(Path.ChangeExtension(portFile, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    internal static bool TryRemoveStaleAdvertisement(PortAdvertisement advertisement)
+    {
+        try
+        {
+            using var portLock = advertisement.Legacy ? null : LockPortFile(advertisement.Path);
+            if (ReadPortFile(advertisement.Path) != advertisement.Contents)
+                return false;
+            File.Delete(advertisement.Path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string ReadPortFile(string path)
+    {
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
 
     private static WorkspaceIdentity? ResolveRequestedWorkspace(string[] args, string workingDirectory)
     {

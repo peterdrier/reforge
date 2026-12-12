@@ -42,18 +42,33 @@ public static class ServeCommand
         // concurrently with requests, so a reload line would otherwise land in someone's output.
         var log = Console.Error;
 
-        log.WriteLine("Loading workspace...");
         // Shutdown is triggered by Ctrl+C (framework token), the `stop` command (shutdown
         // sentinel), or the idle timeout — all converge on this token so the finally block's
         // cleanup runs exactly once.
         using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var identity = WorkspaceIdentity.Resolve(solutionPath);
-        await using var workspace = await HotWorkspace.OpenAsync(identity, log, shutdownCts.Token);
         var portFile = ServerClient.PortFilePath(identity);
+        Directory.CreateDirectory(Path.GetDirectoryName(portFile)!);
+        using var portLock = ReservePortFile(portFile, identity);
+        var instance = Guid.NewGuid();
+        var pendingPortFile = $"{portFile}.{instance:N}.tmp";
+
+        log.WriteLine("Loading workspace...");
+        await using var workspace = await HotWorkspace.OpenAsync(identity, log, shutdownCts.Token);
 
         TcpListener? listener = null;
         Timer? idleTimer = null;
-        string? advertisement = null;
+        var stoppedListening = false;
+        void StopListening()
+        {
+            if (stoppedListening) return;
+            stoppedListening = true;
+            listener?.Stop();
+            RemovePortFile(portFile, log);
+            RemovePortFile(pendingPortFile, log);
+            portLock.Dispose();
+        }
+
         try
         {
             listener = new TcpListener(IPAddress.Loopback, port);
@@ -63,8 +78,9 @@ public static class ServeCommand
             // Write port file. The contents carry the protocol version as well as the port — see
             // ServerClient: it is the only place a client and server built from different commits
             // can discover the mismatch before committing to a wire format neither can parse.
-            advertisement = ServerClient.FormatPortFile(actualPort, identity);
-            await File.WriteAllTextAsync(portFile, advertisement, cancellationToken);
+            var advertisement = ServerClient.FormatPortFile(actualPort, identity, instance);
+            await File.WriteAllTextAsync(pendingPortFile, advertisement, cancellationToken);
+            File.Move(pendingPortFile, portFile, overwrite: true);
 
             log.WriteLine($"Reforge server listening on port {actualPort}");
             log.WriteLine($"Port file: {portFile}");
@@ -98,7 +114,7 @@ public static class ServeCommand
                 idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
 
                 // Process clients sequentially — Roslyn isn't thread-safe for mutations
-                await HandleClientAsync(client, workspace, shutdownCts);
+                await HandleClientAsync(client, workspace, instance, shutdownCts, StopListening);
 
                 idleTimer?.Change(idleMs, Timeout.Infinite);
             }
@@ -110,26 +126,33 @@ public static class ServeCommand
             if (idleTimer is not null)
                 await idleTimer.DisposeAsync(); // waits out a callback already running
             shutdownCts.Cancel();
-            listener?.Stop();
-
-            if (advertisement is not null)
-            {
-                // Best effort: a locked or permission-denied port file must not turn a clean
-                // shutdown into a failure. `stop` and the client both treat a stale one as no server.
-                try
-                {
-                    if (File.Exists(portFile) && await File.ReadAllTextAsync(portFile) == advertisement)
-                        File.Delete(portFile);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    log.WriteLine($"Could not remove port file {portFile}: {ex.Message}");
-                }
-            }
+            StopListening();
         }
     }
 
-    private static async Task HandleClientAsync(TcpClient client, HotWorkspace workspace, CancellationTokenSource shutdownCts)
+    private static FileStream ReservePortFile(string portFile, WorkspaceIdentity identity)
+    {
+        try { return ServerClient.LockPortFile(portFile); }
+        catch (IOException ex)
+        {
+            throw new InvalidOperationException(
+                $"Could not reserve the hot server endpoint for {identity.Path} (configuration '{identity.Configuration}'). " +
+                $"Another server may be running. {ex.Message}", ex);
+        }
+    }
+
+    private static void RemovePortFile(string path, TextWriter log)
+    {
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log.WriteLine($"Could not remove port file {path}: {ex.Message}");
+        }
+    }
+
+    private static async Task HandleClientAsync(
+        TcpClient client, HotWorkspace workspace, Guid instance, CancellationTokenSource shutdownCts,
+        Action stopListening)
     {
         using (client)
         {
@@ -141,7 +164,9 @@ public static class ServeCommand
                 using var reader = new StreamReader(stream, leaveOpen: true);
                 writer = new StreamWriter(stream) { AutoFlush = true };
 
-                var result = await RunRequestAsync(reader, shutdownCts, workspace);
+                var result = await RunRequestAsync(reader, shutdownCts, workspace, instance);
+                if (shutdownCts.IsCancellationRequested)
+                    stopListening(); // Release the endpoint before acknowledging shutdown.
                 await WriteResultAsync(writer, result);
             }
             catch (Exception ex)
@@ -179,7 +204,7 @@ public static class ServeCommand
     /// produce a response, including when this throws.
     /// </summary>
     internal static async Task<RequestResult> RunRequestAsync(
-        StreamReader reader, CancellationTokenSource shutdownCts, HotWorkspace? workspace = null)
+        StreamReader reader, CancellationTokenSource shutdownCts, HotWorkspace? workspace = null, Guid? instance = null)
     {
         // Read the whole request, not a fixed number of lines: the argument payload is
         // length-prefixed and may contain newlines, so the frame ends at end-of-stream. The client
@@ -195,13 +220,14 @@ public static class ServeCommand
         if (string.IsNullOrWhiteSpace(request))
             return new RequestResult(1, $"error: empty command{Environment.NewLine}", "");
 
-        // Shutdown sentinel from the `stop` command — ack, then trip the cancellation that
-        // unwinds the accept loop and runs cleanup. Deliberately a bare line rather than a framed
-        // request, so `stop` from any build can always shut a server down.
-        if (request.Trim() == ServerClient.ShutdownRequest)
+        // Shutdown is independent of request framing. The instance marker keeps an advertisement
+        // left by a dead process from stopping a different server that inherited its port.
+        var trimmedRequest = request.Trim();
+        if (trimmedRequest == ServerClient.ShutdownRequest ||
+            (instance is { } id && trimmedRequest == ServerClient.ScopedShutdownRequest(id)))
         {
             shutdownCts.Cancel();
-            return new RequestResult(0, "", $"ok: shutting down{Environment.NewLine}");
+            return new RequestResult(0, "", ServerClient.ShutdownAcknowledgement + Environment.NewLine);
         }
 
         var parsed = ServerClient.ParseRequest(request);
