@@ -114,7 +114,7 @@ public static class MoveMethodCommand
         await move.MarkCompetingCallsAsync();
         await move.CarryNamesAsync();
         var after = await move.RewriteAsync();
-        return await move.ReboundAsync(after) is { } rebound
+        return (await move.ConditionalCompilationRefusalAsync(after) ?? await move.ReboundAsync(after)) is { } rebound
             ? new TransformRefusal($"Cannot move '{name}': {rebound}")
             : new TransformPlan(after);
     }
@@ -145,6 +145,10 @@ public static class MoveMethodCommand
                 return InstanceRefusal(_name, method.ContainingType, Declaration, SourceModel, ct);
             if (Declaration.GetLeadingTrivia().Any(t => t.IsDirective))
                 return $"Cannot move '{_name}': a preprocessor directive (#region, #if) sits on it; move it by hand.";
+            if (Directives(Declaration).Any(d => d is not (IfDirectiveTriviaSyntax or ElifDirectiveTriviaSyntax
+                    or ElseDirectiveTriviaSyntax or EndIfDirectiveTriviaSyntax or RegionDirectiveTriviaSyntax or EndRegionDirectiveTriviaSyntax)
+                || d.GetRelatedDirectives().Any(related => !Declaration.Span.Contains(related.Span))))
+                return $"Cannot move '{_name}': a preprocessor directive affects code outside the method or changes its compilation context.";
             if (Collision(method, target) is { } collision)
                 return $"Cannot move '{_name}': {collision}.";
             if (TransformRunner.RazorViewBlocker(solution, method, "move") is { } viewBlocker)
@@ -343,6 +347,48 @@ public static class MoveMethodCommand
             }
             return after;
         }
+
+        /// <summary>Reparse the edited file with its own defines so moved trivia cannot carry stale active branches.</summary>
+        public async Task<string?> ConditionalCompilationRefusalAsync(Solution after)
+        {
+            if (!Directives(Declaration).Any()) return null;
+
+            var document = after.GetDocument(TargetDocument.Id)!;
+            var root = (await document.GetSyntaxRootAsync(ct))!;
+            var moved = root.GetAnnotatedNodes(DeclarationKind).OfType<MethodDeclarationSyntax>().Single();
+            var text = await document.GetTextAsync(ct);
+            var sourceViews = SourceDocument.GetLinkedDocumentIds().Append(SourceDocument.Id)
+                .Select(id => solution.GetDocument(id)!).ToArray();
+
+            foreach (var id in TargetDocument.GetLinkedDocumentIds().Append(TargetDocument.Id))
+            {
+                var targetView = after.GetDocument(id)!;
+                var parsed = await CSharpSyntaxTree.ParseText(text, (CSharpParseOptions?)targetView.Project.ParseOptions,
+                    targetView.FilePath ?? "", ct).GetRootAsync(ct);
+                var destination = At(parsed, moved.SpanStart);
+                if (destination is null)
+                    return "preprocessor directives would change the active code in the destination file.";
+
+                var sameProject = sourceViews.FirstOrDefault(d => d.Project.Id == targetView.Project.Id);
+                foreach (var sourceView in sameProject is null ? sourceViews : [sameProject])
+                {
+                    var source = At((await sourceView.GetSyntaxRootAsync(ct))!, Declaration.SpanStart);
+                    if (source is null || !Branches(source).SequenceEqual(Branches(destination)))
+                        return "preprocessor directives would change the active code in the destination file.";
+                }
+            }
+            return null;
+
+            static MethodDeclarationSyntax? At(SyntaxNode root, int start) =>
+                root.FindToken(start).Parent?.FirstAncestorOrSelf<MethodDeclarationSyntax>();
+
+            static IEnumerable<(int Kind, bool Active, bool Taken)> Branches(MethodDeclarationSyntax method) =>
+                Directives(method).Select(d => (d.RawKind, d.IsActive, d is BranchingDirectiveTriviaSyntax { BranchTaken: true }));
+        }
+
+        private static IEnumerable<DirectiveTriviaSyntax> Directives(MethodDeclarationSyntax method) =>
+            method.DescendantTrivia(descendIntoTrivia: true).Where(t => t.IsDirective)
+                .Select(t => t.GetStructure()).OfType<DirectiveTriviaSyntax>();
 
         /// <summary>The first name or call that <paramref name="after"/> binds differently; null when none.</summary>
         public async Task<string?> ReboundAsync(Solution after)

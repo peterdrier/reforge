@@ -38,7 +38,8 @@ internal sealed record FileDiff(string File, string Diff, bool Created = false);
 
 /// <param name="Message">Why nothing was written, when the reason is not <paramref name="CompileErrors"/>.</param>
 internal sealed record TransformReport(
-    bool Applied, IReadOnlyList<FileDiff> Edits, IReadOnlyList<CompileError> CompileErrors, string? Message)
+    bool Applied, IReadOnlyList<FileDiff> Edits, IReadOnlyList<CompileError> CompileErrors, string? Message,
+    string? Warning = null)
 {
     public int ExitCode => Message is null && CompileErrors.Count == 0 ? 0 : 1;
 }
@@ -108,8 +109,17 @@ internal static class TransformRunner
     public static async Task<TransformReport> ExecuteAsync(Solution before, TransformResult result, bool apply,
         CancellationToken ct, Action<string, byte[]>? write = null)
     {
+        var (failures, messages, loaded, total) = BuildInspector.InspectLoad(before);
+        var incomplete = failures > 0 || loaded < total
+            ? $"Incomplete solution load ({loaded}/{total} C# projects loaded, {failures} load failure(s))." +
+                (messages.Count > 0 ? $" {messages[0]}" : "")
+            : null;
+        if (apply && incomplete is not null)
+            return new TransformReport(false, [], [], $"{incomplete} Nothing written.");
+        var warning = incomplete is null ? null : $"{incomplete} Preview covers the loaded projects only.";
+
         if (result is TransformRefusal refusal)
-            return new TransformReport(false, [], [], refusal.Message);
+            return new TransformReport(false, [], [], refusal.Message, warning);
 
         var plan = (TransformPlan)result;
         var after = await PropagateToLinkedDocumentsAsync(before, plan.After, ct);
@@ -117,7 +127,7 @@ internal static class TransformRunner
 
         var documentEdits = await DocumentEditsAsync(before, after, ct);
         if (documentEdits.Conflict is { } conflict)
-            return new TransformReport(false, [], [], conflict);
+            return new TransformReport(false, [], [], conflict, warning);
 
         var edits = documentEdits.Edits.Concat(plan.FileEdits)
             .Where(e => e.OldText != e.NewText)
@@ -128,9 +138,9 @@ internal static class TransformRunner
 
         var errors = await NewCompileErrorsAsync(before, after, dir, ct);
         if (errors.Count > 0 || !apply || edits.Count == 0)
-            return new TransformReport(false, diffs, errors, null);
+            return new TransformReport(false, diffs, errors, null, warning);
 
-        var failure = WriteAll(edits, write ?? WriteAtomically);
+        var failure = WriteAll(edits, write is null ? WriteAtomically : (path, bytes, _) => write(path, bytes));
         return new TransformReport(failure is null, diffs, [], failure);
     }
 
@@ -351,7 +361,7 @@ internal static class TransformRunner
     /// Gives each linked copy of an edited file (the same file compiled once per target framework)
     /// the same text, so every target is verified and the file is written once.
     /// </summary>
-    private static async Task<Solution> PropagateToLinkedDocumentsAsync(Solution before, Solution after, CancellationToken ct)
+    internal static async Task<Solution> PropagateToLinkedDocumentsAsync(Solution before, Solution after, CancellationToken ct)
     {
         foreach (var id in ChangedDocumentIds(before, after))
         {
@@ -496,7 +506,7 @@ internal static class TransformRunner
     /// written from their original bytes and deletes the ones it created.
     /// </summary>
     /// <returns>Null on success, else why nothing (or, if a restore failed too, what) was written.</returns>
-    private static string? WriteAll(IReadOnlyList<FileEdit> edits, Action<string, byte[]> write)
+    private static string? WriteAll(IReadOnlyList<FileEdit> edits, Action<string, byte[], bool> write)
     {
         var staged = new List<(string Path, byte[]? Original, byte[] Updated)>();
         foreach (var edit in edits)
@@ -535,7 +545,7 @@ internal static class TransformRunner
         {
             try
             {
-                write(path, updated);
+                write(path, updated, original is not null);
                 written.Add((path, original));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -546,7 +556,7 @@ internal static class TransformRunner
                     try
                     {
                         if (bytes is null) File.Delete(done);
-                        else write(done, bytes);
+                        else write(done, bytes, true);
                     }
                     catch (Exception again) when (again is IOException or UnauthorizedAccessException) { unrestored.Add(done); }
                 }
@@ -559,17 +569,23 @@ internal static class TransformRunner
     }
 
     /// <summary>Writes beside the file and renames over it, so a failed write leaves the file whole.</summary>
-    private static void WriteAtomically(string path, byte[] bytes)
+    internal static void WriteAtomically(string path, byte[] bytes, bool overwrite)
     {
-        var temp = path + ".reforge-tmp";
+        var temp = Path.Combine(Path.GetDirectoryName(path)!, $".reforge-{Guid.NewGuid():N}.tmp");
+        var owned = false;
         try
         {
-            File.WriteAllBytes(temp, bytes);
-            File.Move(temp, path, overwrite: true);
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                owned = true;
+                stream.Write(bytes);
+            }
+            File.Move(temp, path, overwrite);
+            owned = false;
         }
         finally
         {
-            if (File.Exists(temp)) File.Delete(temp);
+            if (owned) File.Delete(temp);
         }
     }
 
@@ -722,10 +738,14 @@ internal static class TransformRunner
                 filesChanged = report.Edits.Count,
                 edits = report.Edits.Select(e => new { file = e.File, created = e.Created ? true : (bool?)null, diff = e.Diff }),
                 compileErrors = report.CompileErrors.Select(e => new { file = e.File, line = e.Line, id = e.Id, message = e.Message }),
+                warning = report.Warning,
                 message = report.Message
             }, JsonOptions));
             return;
         }
+
+        if (report.Warning is not null)
+            stderr.WriteLine(report.Warning);
 
         if (report.Edits.Count == 0 && report.Message is null)
         {

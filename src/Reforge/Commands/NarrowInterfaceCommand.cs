@@ -11,9 +11,8 @@ namespace Reforge.Commands;
 /// <c>writeCapableInterfaceUsedReadOnly</c>.
 /// </summary>
 /// <remarks>
-/// Only the declared types change. Whether the class still compiles against the narrower interface
-/// — no call to a member it lacks, no hand-off to something wanting the wider one — is the compile
-/// gate's to decide, and its diagnostic is the refusal.
+/// The declared types change, and existing calls must keep their targets. The compile gate
+/// checks that the result still compiles against the narrower interface.
 /// </remarks>
 public static class NarrowInterfaceCommand
 {
@@ -110,7 +109,56 @@ public static class NarrowInterfaceCommand
         if (found == 0)
             return new TransformRefusal(
                 $"'{type.ToDisplayString()}' holds no constructor parameter, primary constructor parameter, field or property typed as '{from.ToDisplayString()}'.");
+        after = await TransformRunner.PropagateToLinkedDocumentsAsync(solution, after, ct);
+        if (await RedirectedCallAsync(solution, after, ct) is { } redirected)
+            return new TransformRefusal(redirected);
         return new TransformPlan(after);
+    }
+
+    private static async Task<string?> RedirectedCallAsync(Solution before, Solution after, CancellationToken ct)
+    {
+        foreach (var (original, edited) in TransformBindings.AffectedDocuments(before, after))
+        {
+            var oldCalls = Calls(await original.GetSyntaxRootAsync(ct)).ToArray();
+            if (oldCalls.Length == 0) continue;
+            var newCalls = Calls(await edited.GetSyntaxRootAsync(ct)).ToArray();
+            if (oldCalls.Length != newCalls.Length || !oldCalls.Select(c => c.RawKind).SequenceEqual(newCalls.Select(c => c.RawKind)))
+                return $"Cannot narrow interface: call sites in {original.Name} could not be matched after the edit.";
+
+            var oldModel = await original.GetSemanticModelAsync(ct);
+            var newModel = await edited.GetSemanticModelAsync(ct);
+            if (oldModel is null || newModel is null) continue;
+
+            foreach (var (oldCall, newCall) in oldCalls.Zip(newCalls))
+            {
+                var previous = oldModel.GetSymbolInfo(oldCall, ct).Symbol;
+                var current = newModel.GetSymbolInfo(newCall, ct).Symbol;
+                // The compile gate reports calls made invalid by the narrower types.
+                if (previous is null || current is null || CallTargetKey(previous) == CallTargetKey(current))
+                    continue;
+                if (TransformBindings.ConstructorDeclarationKey(previous) is { } declaration &&
+                    declaration == TransformBindings.ConstructorDeclarationKey(current))
+                    continue;
+
+                return $"Cannot narrow interface: the call at {TransformBindings.Where(original, oldCall)} would bind to " +
+                    $"'{current.ToDisplayString()}' instead of '{previous.ToDisplayString()}'.";
+            }
+        }
+        return null;
+
+        // A retyped generic holder can still use the same constructor or property declaration.
+        // Method type inference can change runtime behavior even when it selects the same declaration.
+        static string CallTargetKey(ISymbol symbol) =>
+            TransformBindings.Key(symbol is IMethodSymbol { MethodKind: not MethodKind.Constructor }
+                ? symbol
+                : symbol.OriginalDefinition);
+
+        static IEnumerable<SyntaxNode> Calls(SyntaxNode? root) =>
+            root?.DescendantNodes().Where(n => n is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax
+                or ConstructorInitializerSyntax or ElementAccessExpressionSyntax or ElementBindingExpressionSyntax
+                or MemberAccessExpressionSyntax or MemberBindingExpressionSyntax
+                or BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax
+                or AssignmentExpressionSyntax) ?? [];
     }
 
     /// <summary>

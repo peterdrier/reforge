@@ -98,15 +98,50 @@ public static class ExtractInterfaceCommand
         var declarations = type.DeclaringSyntaxReferences.Select(r => r.Span).ToHashSet();
         var parts = root.DescendantNodes().OfType<TypeDeclarationSyntax>().Where(d => declarations.Contains(d.Span)).ToList();
         var target = parts.FirstOrDefault(d => d.BaseList is not null) ?? parts.First(d => d.Span == primary.Span);
-        var implemented = SyntaxFactory.ParseTypeName(typeParameters.Count == 0 ? name : $"{name}<{string.Join(", ", typeParameters)}>");
-        var after = solution.WithDocumentSyntaxRoot(document.Id, root.ReplaceNode(target, WithBaseType(target, implemented)));
+        var addedBase = new SyntaxAnnotation();
+        var implemented = SyntaxFactory.ParseTypeName(typeParameters.Count == 0 ? name : $"{name}<{string.Join(", ", typeParameters)}>")
+            .WithAdditionalAnnotations(addedBase);
+        var rewritten = root.ReplaceNode(target, WithBaseType(target, implemented));
+        var addedSpan = rewritten.GetAnnotatedNodes(addedBase).Single().Span;
+        var after = solution.WithDocumentSyntaxRoot(document.Id, rewritten);
 
         // Added to every project compiling the type's file, so each target framework is verified.
         var folders = Path.GetRelativePath(Path.GetDirectoryName(projectFile)!, Path.GetDirectoryName(path)!)
             .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Where(f => f != ".").ToList();
         foreach (var project in solution.Projects.Where(p => p.FilePath == projectFile))
             after = after.AddDocument(DocumentId.CreateNewId(project.Id), Path.GetFileName(path), SourceText.From(source), folders, path);
+        after = await TransformRunner.PropagateToLinkedDocumentsAsync(solution, after, ct);
+        var linked = document.GetLinkedDocumentIds().Append(document.Id).ToHashSet();
+        foreach (var (original, edited) in TransformBindings.AffectedDocuments(solution, after))
+        {
+            var oldNames = Names(await original.GetSyntaxRootAsync(ct)).ToArray();
+            if (oldNames.Length == 0) continue;
+            var newNames = Names(await edited.GetSyntaxRootAsync(ct))
+                .Where(n => !linked.Contains(edited.Id) || !addedSpan.Contains(n.Span)).ToArray();
+            if (oldNames.Length != newNames.Length)
+                return new TransformRefusal($"Cannot extract '{name}': existing names in {original.Name} could not be matched after the edit.");
+            var oldModel = await original.GetSemanticModelAsync(ct);
+            var newModel = await edited.GetSemanticModelAsync(ct);
+            if (oldModel is null || newModel is null) continue;
+            foreach (var (oldName, newName) in oldNames.Zip(newNames))
+            {
+                var previous = oldModel.GetSymbolInfo(oldName, ct).Symbol;
+                var current = newModel.GetSymbolInfo(newName, ct).Symbol;
+                if (previous is null || (current is not null && TransformBindings.Key(previous) == TransformBindings.Key(current)))
+                    continue;
+                return new TransformRefusal($"Cannot extract '{name}': the name '{oldName}' at {TransformBindings.Where(original, oldName)} " +
+                    $"would no longer refer to '{previous.ToDisplayString()}'.");
+            }
+        }
         return new TransformPlan(after);
+
+        IEnumerable<SimpleNameSyntax> Names(SyntaxNode? syntax) =>
+            syntax?.DescendantNodes(descendIntoTrivia: true).OfType<SimpleNameSyntax>()
+                .Where(n => (n.Identifier.ValueText == name || n.Identifier.ValueText + "Attribute" == name)
+                    && n.Parent is not MemberBindingExpressionSyntax
+                    && (n.Parent is not MemberAccessExpressionSyntax access || access.Name != n)
+                    && (n.Parent is not QualifiedNameSyntax qualified || qualified.Right != n)
+                    && (n.Parent is not AliasQualifiedNameSyntax alias || alias.Name != n)) ?? [];
     }
 
     /// <summary>The public instance methods to extract, in declaration order, or why there are none.</summary>
