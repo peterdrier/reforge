@@ -46,6 +46,10 @@ def main():
         base = json.load(f)
     with open(sys.argv[2]) as f:
         head = json.load(f)
+    if any(r.get("scope") != "solution" or not r.get("configHash") for r in (base, head)):
+        sys.exit("Self-score requires two complete solution reports with scoring fingerprints.")
+    if any(base.get(k) != head.get(k) for k in ("scoringVersion", "configHash", "libraryMode")):
+        sys.exit("Self-score settings differ. Rescore both trees with the same version and configuration.")
     base_sha = sys.argv[3][:7] if len(sys.argv) > 3 else "base"
     head_sha = sys.argv[4][:7] if len(sys.argv) > 4 else "head"
 

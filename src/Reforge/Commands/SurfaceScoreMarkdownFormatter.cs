@@ -76,6 +76,7 @@ internal static class SurfaceScoreMarkdownFormatter
         sb.AppendLine($"## Baseline comparison (`{Path.GetFileName(baseline.BaselinePath)}`)");
         sb.AppendLine();
         sb.AppendLine($"- **Verdict**: `{s.Verdict}` — **improvement: {s.Improvement}** (neither axis worse, or a bounded split or coupling-fix trade){lowConfidence}");
+        if (s.TradeReason is { } reason) sb.AppendLine($"- Accepted trade `{reason}`");
         sb.AppendLine($"- **Surface**: {s.BaseSurface} → {s.NowSurface} ({s.SurfaceDelta:+0;-0;0})");
         sb.AppendLine($"- **Implementation shape**: {s.BaseShape} → {s.NowShape} ({s.ShapeDelta:+0;-0;0})");
         sb.AppendLine();

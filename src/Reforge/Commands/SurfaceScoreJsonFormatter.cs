@@ -94,6 +94,7 @@ internal static class SurfaceScoreJsonFormatter
             path = baseline.BaselinePath,
             verdict = baseline.Solution.Verdict,
             improvement = baseline.Solution.Improvement,
+            tradeReason = baseline.Solution.TradeReason,
             // Additive: only present (true) when the baseline and current build states differ —
             // null (and so omitted by WhenWritingNull) on a matched comparison, so a clean-vs-clean
             // run stays byte-identical to pre-guard output. Detail lives in `diagnostics`.
@@ -102,7 +103,7 @@ internal static class SurfaceScoreJsonFormatter
             implementationShape = new { @base = baseline.Solution.BaseShape, now = baseline.Solution.NowShape, delta = baseline.Solution.ShapeDelta },
             groups = baseline.Groups
                 .Where(g => g.SurfaceDelta != 0 || g.ShapeDelta != 0)
-                .Select(g => new { scope = g.Scope, verdict = g.Verdict, improvement = g.Improvement, surfaceDelta = g.SurfaceDelta, shapeDelta = g.ShapeDelta })
+                .Select(g => new { scope = g.Scope, verdict = g.Verdict, improvement = g.Improvement, tradeReason = g.TradeReason, surfaceDelta = g.SurfaceDelta, shapeDelta = g.ShapeDelta })
                 .ToArray()
         };
 
@@ -166,6 +167,7 @@ internal static class SurfaceScoreJsonFormatter
                     : (int?)null
             },
             configPath = report.ConfigPath,
+            configHash = report.ConfigHash,
             configuredSections = report.ConfiguredSections,
             scope = groupFilter is null ? "solution" : $"group:{groupFilter}",
             byRule = effectiveByRule

@@ -99,6 +99,7 @@ public sealed class ScoreReport
     public List<string> DuplicateOwners { get; } = new();
     public List<ScoreDiagnostic> Diagnostics { get; } = new();
     public string? ConfigPath { get; set; }
+    public string? ConfigHash { get; set; }
     /// <summary>Whether the run scored the solution as a library (see <see cref="SurfaceScoreConfig.LibraryMode"/>).</summary>
     public bool LibraryMode { get; init; }
     public int TypesAnalyzed { get; set; }

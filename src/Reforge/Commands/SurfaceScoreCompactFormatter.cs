@@ -63,8 +63,9 @@ internal static class SurfaceScoreCompactFormatter
     {
         var s = baseline.Solution;
         var lowConfidence = baseline.BuildStateMismatch ? " lowConfidence=true" : "";
+        var trade = s.TradeReason is null ? "" : $" tradeReason={s.TradeReason}";
         Console.WriteLine();
-        Console.WriteLine($"vs baseline ({Path.GetFileName(baseline.BaselinePath)}): verdict={s.Verdict} improvement={s.Improvement}{lowConfidence} " +
+        Console.WriteLine($"vs baseline ({Path.GetFileName(baseline.BaselinePath)}): verdict={s.Verdict} improvement={s.Improvement}{trade}{lowConfidence} " +
                           $"surface {s.BaseSurface}->{s.NowSurface} ({s.SurfaceDelta:+0;-0;0}) implementationShape {s.BaseShape}->{s.NowShape} ({s.ShapeDelta:+0;-0;0})");
         if (report.SuspiciousImprovements.Count == 0) return;
 
