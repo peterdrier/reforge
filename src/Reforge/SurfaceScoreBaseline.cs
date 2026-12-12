@@ -114,11 +114,24 @@ public static class SurfaceScoreBaseline
     /// Why a baseline's totals cannot be compared with this run's, or null when they can: it was
     /// scored under another <see cref="ScoringVersion"/>.
     /// </summary>
-    public static string? VersionMismatch(string baselineJsonPath)
+    public static string? VersionMismatch(string baselineJsonPath) =>
+        CheckFile(baselineJsonPath, root => VersionMismatch(root, baselineJsonPath));
+
+    private static string? CheckFile(string path, Func<JsonElement, string?> check)
     {
-        using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
-        return VersionMismatch(doc.RootElement, baselineJsonPath);
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return check(doc.RootElement);
+        }
+        catch (Exception ex) when (IsReadError(ex))
+        {
+            return $"Cannot read baseline '{path}': {ex.Message}";
+        }
     }
+
+    private static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException;
 
     private static string? VersionMismatch(JsonElement root, string path)
     {
@@ -128,15 +141,12 @@ public static class SurfaceScoreBaseline
                $"{ScoringVersion}, so its totals do not compare; rescore the baseline commit with this reforge version. No comparison made.";
     }
 
-    public static string? ModeMismatch(string baselineJsonPath, bool libraryMode)
-    {
-        using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
-        return ModeMismatch(doc.RootElement, baselineJsonPath, libraryMode);
-    }
+    public static string? ModeMismatch(string baselineJsonPath, bool libraryMode) =>
+        CheckFile(baselineJsonPath, root => ModeMismatch(root, baselineJsonPath, libraryMode));
 
     private static string? ModeMismatch(JsonElement root, string path, bool libraryMode)
     {
-        var baselineLibrary = root.TryGetProperty("libraryMode", out var v) && v.ValueKind == JsonValueKind.True;
+        var baselineLibrary = root.TryGetProperty("libraryMode", out var v) && v.GetBoolean();
         if (baselineLibrary == libraryMode) return null;
         string Mode(bool library) => library ? "library" : "application";
         return $"--baseline '{path}' was scored in {Mode(baselineLibrary)} mode and this run is in {Mode(libraryMode)} mode, " +
@@ -171,7 +181,7 @@ public static class SurfaceScoreBaseline
                 return Refuse("baseline-invalid", $"Incomplete score in '{path}'. No comparison made.");
             return Compare(now, path, root);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+        catch (Exception ex) when (IsReadError(ex))
         {
             return Refuse("baseline-invalid", $"Cannot read baseline '{path}': {ex.Message}. No comparison made.");
         }

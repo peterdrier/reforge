@@ -115,6 +115,8 @@ These lookups use Roslyn, so they find what grep misses (interface dispatch, `na
 
 When two projects declare the same fully qualified name, use a project path relative to the solution, e.g. `reforge members src/Beta/Beta.csproj::Common.Page`. A unique project stem such as `Beta::Common.Page` also works. This syntax works in transforms too.
 
+When two referenced libraries declare the same name, use the assembly qualifier shown in the candidate list. In a solution targeting multiple frameworks, `reforge implementations System.IDisposable` searches across core libraries. Use `System.Runtime::System.IDisposable` to select that assembly.
+
 Symbol resolution failures exit 1 and set MCP `isError`. JSON includes `status` of `notFound` with suggestions or `ambiguous` with source candidates. A resolved symbol with no results exits 0.
 
 | Command | What it finds |
@@ -165,7 +167,7 @@ Symbol resolution failures exit 1 and set MCP `isError`. JSON includes `status` 
 
 Each transform prints a diff and writes nothing. With `--apply` it writes the files, but only if the edited solution compiles with no error the original lacked. A write that fails part-way is rolled back.
 
-An incomplete project load allows a preview with a warning and blocks writes. Project pruning skips conditional references it cannot verify. Review the diff and run the relevant builds and tests after applying edits, including other shipping configurations.
+An incomplete project load allows a preview with a warning and blocks writes. This also applies when a solution filter excludes C# projects that could contain callers. Use the full solution for those edits. Project pruning skips conditional references it cannot verify. Review the diff and run the relevant builds and tests after applying edits, including other shipping configurations.
 
 | Command | What it changes |
 |---------|---------|
@@ -194,6 +196,8 @@ claude mcp add reforge -- reforge mcp --solution /abs/path/Solution.slnx
 ```
 
 The CLI reuses a server only for the same solution or filter and build configuration. Restart older servers after upgrading to protocol 3. TCP and MCP refresh pending file changes before running a query and report failed reloads. After repairing a failed reload, save the corrected file and retry.
+
+Servers in the same directory keep separate endpoints under `.reforge-ports/`. Use the same `--solution` and `REFORGE_CONFIGURATION` when stopping a server. Add `.reforge-ports/` to your project's ignore file.
 
 ### Options
 

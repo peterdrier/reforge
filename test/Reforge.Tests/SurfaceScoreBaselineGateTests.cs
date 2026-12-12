@@ -97,6 +97,22 @@ public class SurfaceScoreBaselineGateTests
     }
 
     [Fact]
+    public void MalformedReport_ReturnsDiagnosticsFromBothPublicChecksAndTheCliGate()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, "{");
+            Assert.Contains("Cannot read baseline", SurfaceScoreBaseline.VersionMismatch(path));
+            Assert.Contains("Cannot read baseline", SurfaceScoreBaseline.ModeMismatch(path, false));
+            var report = new ScoreReport();
+            Assert.Null(SurfaceScoreBaseline.CompareIfCompatible(report, path));
+            Assert.Equal("baseline-invalid", Assert.Single(report.Diagnostics).Code);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void MissingGroupDespiteSolutionLabel_DoesNotProduceAVerdict()
     {
         var path = Path.GetTempFileName();
