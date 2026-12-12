@@ -116,7 +116,7 @@ public static class HistoryCommand
                     var limit = parseResult.GetValue(limitOption);
                     Console.Write(format == OutputFormat.Json ? BlameJson(report, limit) : BlameCompact(report, limit));
                     Telemetry.Log("history", $"blame commits={report.CommitsInRange} scored={report.Scored}", report.Culprits.Count, sw.ElapsedMilliseconds);
-                    return 0;
+                    return report.ExitCode;
                 }
 
                 var result = await HistoryRunner.RunAsync(options, output!, Console.Error, ct);
@@ -199,10 +199,23 @@ public static class HistoryCommand
     internal static string BlameCompact(BlameReport r, int? limit)
     {
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine($"blame {r.Base[..7]}..{r.Head[..7]} ({r.Mode}): {r.CommitsInRange} commits, {r.Scored} scored; " +
-                      $"surface {Signed(r.SurfaceDelta)}, implementation {Signed(r.ImplementationDelta)}, total {Signed(r.TotalDelta)}");
-        if (r.Culprits.Count == 0) sb.AppendLine("no commit raised surface or implementation shape");
+        sb.Append($"blame {r.Base[..7]}..{r.Head[..7]} ({r.Mode}): {r.CommitsInRange} commits, {r.Scored} scored; ");
+        if (r.Scored < 2)
+            sb.AppendLine("inconclusive (at least two scores required)");
+        else if (r.PolicyChanges.Count > 0)
+        {
+            sb.AppendLine("scoring policy changed, no overall delta");
+            foreach (var change in r.PolicyChanges)
+                sb.AppendLine($"  {change.From[..7]}..{change.Commit[..7]} config {change.Before} -> {change.After}");
+        }
         else
+        {
+            if (r.ComparedBase is { } start && r.ComparedHead is { } end && (start != r.Base || end != r.Head))
+                sb.Append($"compared {start[..7]}..{end[..7]}: ");
+            sb.AppendLine($"surface {Signed(r.SurfaceDelta!.Value)}, implementation {Signed(r.ImplementationDelta!.Value)}, total {Signed(r.TotalDelta!.Value)}");
+            if (r.Culprits.Count == 0) sb.AppendLine("no increase found between scored commits");
+        }
+        if (r.Culprits.Count > 0)
         {
             var shown = r.Culprits.Take(limit ?? int.MaxValue).ToList();
             sb.AppendLine($"{r.Culprits.Count} commit(s) raised the score{(shown.Count < r.Culprits.Count ? $", top {shown.Count}" : "")}:");
@@ -226,8 +239,12 @@ public static class HistoryCommand
         JsonSerializer.Serialize(new
         {
             command = "history-blame",
+            status = r.Status,
             @base = r.Base,
             head = r.Head,
+            comparedBase = r.ComparedBase,
+            comparedHead = r.ComparedHead,
+            policyChanges = r.PolicyChanges,
             mode = r.Mode,
             commitsInRange = r.CommitsInRange,
             scored = r.Scored,
