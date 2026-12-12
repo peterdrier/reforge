@@ -434,6 +434,45 @@ public class HotServerReloadTests
     private static bool IsFullReload(string line) => line.StartsWith("Workspace reloaded", StringComparison.Ordinal);
 
     [Fact]
+    public async Task RelayRequiresTheRequestedSolutionAndConfiguration()
+    {
+        await using var server = await StartMiniServerAsync();
+        var sibling = CreateMiniSolution();
+        var serverDirectory = Path.GetDirectoryName(server.SolutionPath)!;
+        var otherSolution = Path.Combine(serverDirectory, "Other.slnx");
+        File.Copy(server.SolutionPath, otherSolution);
+        var originalDirectory = Directory.GetCurrentDirectory();
+        var configuration = Environment.GetEnvironmentVariable("REFORGE_CONFIGURATION");
+        try
+        {
+            Directory.SetCurrentDirectory(serverDirectory);
+            Assert.Equal(0, await ServerClient.TryRelayAsync(["members", "Greeter", "--solution=./Mini.slnx"]));
+            Assert.Null(await ServerClient.TryRelayAsync(["members", "Greeter", "--solution", "Other.slnx"]));
+            Assert.Null(await ServerClient.TryRelayAsync(["members", "Greeter", "--solution=Other.slnx"]));
+            Assert.Null(await ServerClient.TryRelayAsync(["members", "Greeter", "--solution", Path.Combine(sibling, "Mini.slnx")]));
+            Assert.Null(await ServerClient.TryRelayAsync(["members", "Greeter", "--solution", "Missing.slnx"]));
+
+            var identity = WorkspaceIdentity.Resolve(server.SolutionPath);
+            var wrongConfig = identity with { Configuration = identity.Configuration + "-other" };
+            foreach (var request in new[]
+                     {
+                         ServerClient.FormatRequest(serverDirectory, ["members", "Greeter", "--solution=Other.slnx"], identity),
+                         ServerClient.FormatRequest(serverDirectory, ["members", "Greeter", "--solution=Mini.slnx"], wrongConfig)
+                     })
+                Assert.Equal(ServerClient.WorkspaceMismatch, await server.SendRawAsync(request));
+
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", wrongConfig.Configuration);
+            Assert.Null(await ServerClient.TryRelayAsync(["members", "Greeter", "--solution", server.SolutionPath]));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("REFORGE_CONFIGURATION", configuration);
+            Directory.SetCurrentDirectory(originalDirectory);
+            Directory.Delete(sibling, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task EditedSourceFile_IsServedWithoutAFullReload()
     {
         await using var server = await StartMiniServerAsync();

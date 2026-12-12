@@ -45,6 +45,7 @@ internal sealed class McpServer
 
     private readonly TextWriter _output;
     private readonly Task _workspaceReady;
+    private readonly Func<CancellationToken, Task<HotWorkspace.Lease>>? _acquireWorkspace;
     private readonly RootCommand _root;
     private readonly Dictionary<string, Tool> _tools;
 
@@ -53,13 +54,16 @@ internal sealed class McpServer
 
     /// <param name="output">The transport. Receives one JSON-RPC frame per line and nothing else.</param>
     /// <param name="workspaceReady">
-    /// Completes once <see cref="WorkspaceHelper.HotSolution"/> is set. <c>tools/call</c> awaits it;
+    /// Completes once the initial workspace opens. <c>tools/call</c> awaits it;
     /// if it faults, each call reports the failure as a tool error.
     /// </param>
-    internal McpServer(TextWriter output, Task workspaceReady)
+    /// <param name="acquireWorkspace">Refreshes and holds the workspace during each command.</param>
+    internal McpServer(TextWriter output, Task workspaceReady,
+        Func<CancellationToken, Task<HotWorkspace.Lease>>? acquireWorkspace = null)
     {
         _output = output;
         _workspaceReady = workspaceReady;
+        _acquireWorkspace = acquireWorkspace;
         _root = BuildRoot(out _tools);
     }
 
@@ -178,7 +182,19 @@ internal sealed class McpServer
             return Result(id, ToolResult(isError: true, $"Workspace failed to load: {ex.Message}"));
         }
 
-        return Result(id, await InvokeAsync(args, ct));
+        HotWorkspace.Lease? lease;
+        try
+        {
+            lease = _acquireWorkspace is null ? null : await _acquireWorkspace(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return Result(id, ToolResult(isError: true, ex.Message));
+        }
+
+        using (lease)
+        using (lease is null ? null : WorkspaceHelper.UseSnapshot(lease.Snapshot))
+            return Result(id, await InvokeAsync(args, ct));
     }
 
     /// <summary>

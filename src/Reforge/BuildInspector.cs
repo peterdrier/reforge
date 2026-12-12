@@ -114,22 +114,22 @@ public static class BuildInspector
     /// </summary>
     internal static (int Failures, IReadOnlyList<string> Messages, int Loaded, int Total) InspectLoad(Solution solution)
     {
-        var opened = WorkspaceHelper.LastOpened;
-        var ours = opened is not null && string.Equals(opened.Value.SolutionFilePath, solution.FilePath, StringComparison.OrdinalIgnoreCase);
-        var listedFrom = ours ? opened!.Value.Requested : solution.FilePath;
-
+        var snapshot = WorkspaceHelper.SnapshotOf(solution);
         var inWorkspace = new HashSet<string>(
             solution.Projects.Where(p => p.FilePath is not null).Select(p => Path.GetFullPath(p.FilePath!)),
-            StringComparer.OrdinalIgnoreCase);
-        var listed = listedFrom is null || !File.Exists(listedFrom) ? null : ListedProjects(listedFrom);
+            WorkspaceIdentity.PathComparer);
+        IReadOnlyList<string>? listed = snapshot is not null
+            ? snapshot.ListedProjects.IsDefault ? null : snapshot.ListedProjects
+            : File.Exists(solution.FilePath) ? ListedProjects(solution.FilePath!) : null;
         // With no solution file to read (an in-memory workspace, or a kind this does not parse)
         // there is no list to check against, so only the failures count.
         var (loaded, total) = listed is null
             ? (inWorkspace.Count, inWorkspace.Count)
             : (listed.Count(inWorkspace.Contains), listed.Count);
 
-        if (!ours) return (0, Array.Empty<string>(), loaded, total);
-        var failures = WorkspaceHelper.FailureMessages.Where(m => IsLoadFailure(m, inWorkspace)).ToList();
+        if (snapshot is null) return (0, Array.Empty<string>(), loaded, total);
+        var failures = snapshot.Diagnostics.Where(d => d.Kind == WorkspaceDiagnosticKind.Failure)
+            .Select(d => d.Message).Where(m => IsLoadFailure(m, inWorkspace)).ToList();
         return (failures.Count, failures, loaded, total);
     }
 
@@ -201,7 +201,7 @@ public static class BuildInspector
         return relative
             .Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
             .Select(p => Path.GetFullPath(Path.Combine(dir, ToLocal(p))))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Distinct(WorkspaceIdentity.PathComparer)
             .ToList();
     }
 

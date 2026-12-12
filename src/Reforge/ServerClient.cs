@@ -33,10 +33,11 @@ namespace Reforge;
 public static class ServerClient
 {
     /// <summary>Wire-format version this build speaks. Bump whenever the framing below changes.</summary>
-    public const int ProtocolVersion = 2;
+    public const int ProtocolVersion = 3;
 
-    internal const string RequestHeader = "__reforge_req_v2__";
-    internal const string ResponseHeader = "__reforge_res_v2__";
+    internal const string RequestHeader = "__reforge_req_v3__";
+    internal const string ResponseHeader = "__reforge_res_v3__";
+    internal const string WorkspaceMismatch = "__reforge_workspace_mismatch_v3__\n";
 
     /// <summary>Single-line request the <c>stop</c> command sends. Understood by every version.</summary>
     internal const string ShutdownRequest = "__shutdown__";
@@ -45,7 +46,10 @@ public static class ServerClient
     /// A reachable server: its port, the protocol version it advertises (0 = predates the marker),
     /// and which build of reforge it is running ("" = predates that marker).
     /// </summary>
-    public sealed record ServerEndpoint(int Port, int Protocol, string Build = "");
+    public sealed record ServerEndpoint(int Port, int Protocol, string Build = "")
+    {
+        internal WorkspaceIdentity? Workspace { get; init; }
+    }
 
     /// <summary>
     /// Which build of reforge this process is: the package version, plus the module's identifier so
@@ -93,7 +97,12 @@ public static class ServerClient
     /// </remarks>
     public static async Task<int?> TryRelayAsync(string[] args)
     {
-        var endpoint = FindServerEndpoint(args);
+        var workingDirectory = Directory.GetCurrentDirectory();
+        var identity = ResolveRequestedWorkspace(args, workingDirectory);
+        if (identity is null)
+            return null;
+
+        var endpoint = ReadEndpoint(PortFilePath(identity));
         if (endpoint is null)
             return null;
 
@@ -128,6 +137,9 @@ public static class ServerClient
             return null;
         }
 
+        if (!identity.Matches(endpoint.Workspace))
+            return null;
+
         // Once any request byte is on the wire the server may have executed the command, so a
         // later failure must NOT fall back to the cold path — `snapshot --append` would write its
         // CSV row twice. Set before the write, not after: a partial write is still a possible
@@ -144,12 +156,15 @@ public static class ServerClient
             using var reader = new StreamReader(stream);
 
             dispatched = true;
-            await writer.WriteAsync(FormatRequest(Directory.GetCurrentDirectory(), args));
+            await writer.WriteAsync(FormatRequest(workingDirectory, args, identity));
 
             // Shut down the write side so the server knows we're done
             client.Client.Shutdown(SocketShutdown.Send);
 
             var response = await reader.ReadToEndAsync();
+            if (response == WorkspaceMismatch)
+                return null; // rejected before dispatch
+
             var parsed = ParseResponse(response);
             if (parsed is null)
             {
@@ -180,8 +195,8 @@ public static class ServerClient
     // ---------------- Wire format ----------------
 
     /// <summary>
-    /// Request framing: a header line carrying the length of the working directory, the argument
-    /// count and each argument's length, then the working directory and the arguments concatenated.
+    /// Request framing: a header line carrying lengths for the working directory, workspace path,
+    /// configuration and each argument, followed by those fields concatenated.
     ///
     /// <para>The client's working directory travels with the request because the server runs in
     /// whatever directory it was started from: without it a relative <c>--config</c>,
@@ -198,14 +213,17 @@ public static class ServerClient
     /// travels as an array. This also makes the two directions symmetric — see
     /// <see cref="FormatResponse"/> for the same reasoning about output.</para>
     /// </summary>
-    internal static string FormatRequest(string workingDirectory, IReadOnlyList<string> args)
+    internal static string FormatRequest(string workingDirectory, IReadOnlyList<string> args, WorkspaceIdentity? workspace = null)
     {
+        var path = workspace?.Path ?? "";
+        var configuration = workspace?.Configuration ?? "";
         var sb = new System.Text.StringBuilder();
-        sb.Append(RequestHeader).Append(' ').Append(workingDirectory.Length).Append(' ').Append(args.Count);
+        sb.Append(RequestHeader).Append(' ').Append(workingDirectory.Length)
+            .Append(' ').Append(path.Length).Append(' ').Append(configuration.Length).Append(' ').Append(args.Count);
         foreach (var arg in args)
             sb.Append(' ').Append(arg.Length);
 
-        sb.Append('\n').Append(workingDirectory);
+        sb.Append('\n').Append(workingDirectory).Append(path).Append(configuration);
         foreach (var arg in args)
             sb.Append(arg);
 
@@ -213,9 +231,9 @@ public static class ServerClient
     }
 
     /// <summary>
-    /// Splits a framed request. Null when it isn't one — a pre-v2 client, or a truncated read.
+    /// Splits a framed request. Null for an incompatible or incomplete frame.
     /// </summary>
-    internal static (string WorkingDirectory, string[] Args)? ParseRequest(string request)
+    internal static (string WorkingDirectory, string[] Args, WorkspaceIdentity? Workspace)? ParseRequest(string request)
     {
         if (!request.StartsWith(RequestHeader, StringComparison.Ordinal)) return null;
 
@@ -223,19 +241,21 @@ public static class ServerClient
         if (newline < 0) return null;
 
         var header = request[..newline].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (header.Length < 3) return null;
+        if (header.Length < 5 || header[0] != RequestHeader) return null;
         if (!int.TryParse(header[1], out var workingDirectoryLength) || workingDirectoryLength < 0) return null;
-        if (!int.TryParse(header[2], out var argCount) || argCount < 0) return null;
+        if (!int.TryParse(header[2], out var pathLength) || pathLength < 0) return null;
+        if (!int.TryParse(header[3], out var configLength) || configLength < 0) return null;
+        if (!int.TryParse(header[4], out var argCount) || argCount < 0) return null;
 
         // Checked before allocating anything sized by argCount, so a malformed header cannot ask
         // this process for an arbitrarily large array.
-        if (header.Length != 3 + argCount) return null;
+        if (header.Length - 5 != argCount) return null;
 
         var lengths = new int[argCount];
-        long total = workingDirectoryLength;
+        long total = (long)workingDirectoryLength + pathLength + configLength;
         for (int i = 0; i < argCount; i++)
         {
-            if (!int.TryParse(header[3 + i], out lengths[i]) || lengths[i] < 0) return null;
+            if (!int.TryParse(header[5 + i], out lengths[i]) || lengths[i] < 0) return null;
             total += lengths[i];
         }
 
@@ -245,14 +265,17 @@ public static class ServerClient
         if (total != body.Length) return null;
 
         var args = new string[argCount];
-        int offset = workingDirectoryLength;
+        var workspace = pathLength == 0 ? null : new WorkspaceIdentity(
+            body.Substring(workingDirectoryLength, pathLength),
+            body.Substring(workingDirectoryLength + pathLength, configLength));
+        int offset = workingDirectoryLength + pathLength + configLength;
         for (int i = 0; i < argCount; i++)
         {
             args[i] = body.Substring(offset, lengths[i]);
             offset += lengths[i];
         }
 
-        return (body[..workingDirectoryLength], args);
+        return (body[..workingDirectoryLength], args, workspace);
     }
 
     /// <summary>
@@ -294,6 +317,11 @@ public static class ServerClient
     public static string FormatPortFile(int port)
         => $"{port}\nprotocol={ProtocolVersion}\nbuild={BuildIdentity}\n";
 
+    internal static string FormatPortFile(int port, WorkspaceIdentity workspace)
+        => FormatPortFile(port) +
+           $"solution={System.Text.Json.JsonSerializer.Serialize(workspace.Path)}\n" +
+           $"configuration={System.Text.Json.JsonSerializer.Serialize(workspace.Configuration)}\n";
+
     /// <summary>
     /// Reads a port file. Protocol is 0 and build is empty when those markers are absent — the shape
     /// an older server writes. Null when there is no port to be found at all.
@@ -309,6 +337,8 @@ public static class ServerClient
 
         int protocol = 0;
         string build = "";
+        string? path = null;
+        string? configuration = null;
         for (int i = 1; i < lines.Length; i++)
         {
             var line = lines[i].Trim();
@@ -317,17 +347,33 @@ public static class ServerClient
                 protocol = version;
             else if (line.StartsWith(buildMarker, StringComparison.Ordinal))
                 build = line[buildMarker.Length..];
+            else if (line.StartsWith("solution=", StringComparison.Ordinal))
+                path = ReadPortFileString(line["solution=".Length..]);
+            else if (line.StartsWith("configuration=", StringComparison.Ordinal))
+                configuration = ReadPortFileString(line["configuration=".Length..]);
         }
 
-        return new ServerEndpoint(port, protocol, build);
+        return new ServerEndpoint(port, protocol, build)
+        {
+            Workspace = path is { Length: > 0 } && configuration is not null ? new(path, configuration) : null
+        };
+    }
+
+    private static string? ReadPortFileString(string value)
+    {
+        try { return System.Text.Json.JsonSerializer.Deserialize<string>(value); }
+        catch (System.Text.Json.JsonException) { return null; }
     }
 
     /// <summary>Resolves the running server's port and protocol from the .reforge-port file.</summary>
     public static ServerEndpoint? FindServerEndpoint(string[] args)
     {
-        var portFile = FindPortFile(args);
-        if (portFile is null) return null;
+        var identity = ResolveRequestedWorkspace(args, Directory.GetCurrentDirectory());
+        return identity is null ? null : ReadEndpoint(PortFilePath(identity));
+    }
 
+    private static ServerEndpoint? ReadEndpoint(string portFile)
+    {
         try
         {
             return ParsePortFile(File.ReadAllText(portFile));
@@ -339,41 +385,36 @@ public static class ServerClient
     }
 
     /// <summary>
-    /// Locates the .reforge-port file: the --solution directory first (most reliable),
-    /// then searching upward from CWD. Returns the path if it exists, else null.
+    /// Locates the port file beside the requested workspace.
     /// </summary>
     public static string? FindPortFile(string[] args)
     {
-        var solutionDir = GetSolutionDirFromArgs(args);
-        if (solutionDir is not null)
-        {
-            var portFile = Path.Combine(solutionDir, ".reforge-port");
-            if (File.Exists(portFile))
-                return portFile;
-        }
-
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (dir is not null)
-        {
-            var portFile = Path.Combine(dir.FullName, ".reforge-port");
-            if (File.Exists(portFile))
-                return portFile;
-            dir = dir.Parent;
-        }
-        return null;
+        var identity = ResolveRequestedWorkspace(args, Directory.GetCurrentDirectory());
+        if (identity is null) return null;
+        var path = PortFilePath(identity);
+        return File.Exists(path) ? path : null;
     }
 
-    private static string? GetSolutionDirFromArgs(string[] args)
+    internal static string PortFilePath(WorkspaceIdentity workspace)
+        => Path.Combine(Path.GetDirectoryName(workspace.Path)!, ".reforge-port");
+
+    private static WorkspaceIdentity? ResolveRequestedWorkspace(string[] args, string workingDirectory)
     {
-        for (int i = 0; i < args.Length - 1; i++)
+        string? solutionPath = null;
+        for (int i = 0; i < args.Length && args[i] != "--"; i++)
         {
-            if (args[i] == "--solution")
-            {
-                var solutionPath = args[i + 1];
-                if (File.Exists(solutionPath))
-                    return Path.GetDirectoryName(Path.GetFullPath(solutionPath));
-            }
+            if (args[i] != "--solution" && !args[i].StartsWith("--solution=", StringComparison.Ordinal))
+                continue;
+            if (solutionPath is not null)
+                return null;
+            if (args[i] == "--solution" && i + 1 == args.Length)
+                return null;
+            solutionPath = args[i] == "--solution" ? args[++i] : args[i]["--solution=".Length..];
         }
-        return null;
+        try { return WorkspaceIdentity.Resolve(solutionPath, workingDirectory); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 }

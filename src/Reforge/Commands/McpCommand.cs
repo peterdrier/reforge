@@ -1,9 +1,6 @@
 using System.CommandLine;
 using System.Diagnostics;
 using System.Text;
-using System.Threading.Channels;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.MSBuild;
 
 namespace Reforge.Commands;
 
@@ -25,8 +22,6 @@ public static class McpCommand
         return command;
     }
 
-    private sealed record HotWorkspace(MSBuildWorkspace Workspace, FileSystemWatcher[] Watchers, Task ReloadLoop);
-
     private static async Task RunAsync(string? solutionPath, CancellationToken cancellationToken)
     {
         // stdout is the transport and carries frames only. The server writes frames to its own
@@ -40,65 +35,36 @@ public static class McpCommand
         Console.SetOut(log);
 
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var changes = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
-
         // Load in the background so initialize and tools/list answer at once; tools/call waits.
-        var loading = Task.Run(() => LoadAsync(solutionPath, changes, log, shutdown.Token), CancellationToken.None);
+        var loading = Task.Run(() => LoadAsync(solutionPath, log, shutdown.Token), CancellationToken.None);
         try
         {
-            await new McpServer(transport, loading).RunAsync(input, shutdown.Token);
+            await new McpServer(transport, loading, async ct => await (await loading).AcquireAsync(ct))
+                .RunAsync(input, shutdown.Token);
             log.WriteLine("stdin closed, shutting down.");
         }
         finally
         {
-            // Same order as `serve`: stop everything that can still swap HotSolution before
-            // clearing it and disposing the workspace it came from.
             shutdown.Cancel();
-            changes.Writer.TryComplete();
             HotWorkspace? hot = null;
             try { hot = await loading; }
             catch { /* cancelled by this shutdown, or a failure LoadAsync has already logged */ }
-            if (hot is not null)
-            {
-                foreach (var watcher in hot.Watchers)
-                    watcher.Dispose();
-                await hot.ReloadLoop; // never faults; it logs its own failures
-                hot.Workspace.Dispose();
-            }
-            WorkspaceHelper.HotSolution = null;
+            if (hot is not null) await hot.DisposeAsync();
             Console.SetOut(originalOut);
         }
     }
 
     private static async Task<HotWorkspace> LoadAsync(
-        string? solutionPath, Channel<string> changes, TextWriter log, CancellationToken ct)
+        string? solutionPath, TextWriter log, CancellationToken ct)
     {
         try
         {
-            var resolved = solutionPath ?? WorkspaceHelper.FindSolutionFile();
-            log.WriteLine($"Loading workspace {resolved}...");
+            var identity = WorkspaceIdentity.Resolve(solutionPath);
+            log.WriteLine($"Loading workspace {identity.Path}...");
             var sw = Stopwatch.StartNew();
-
-            var workspace = MSBuildWorkspace.Create();
-            workspace.RegisterWorkspaceFailedHandler(e => log.WriteLine($"workspace: {e.Diagnostic.Message}"));
-            Solution solution;
-            try
-            {
-                solution = await workspace.OpenSolutionAsync(resolved, cancellationToken: ct);
-            }
-            catch
-            {
-                workspace.Dispose();
-                throw;
-            }
-
-            WorkspaceHelper.HotSolution = solution;
-            var solutionFilePath = solution.FilePath!;
-            var root = Path.GetDirectoryName(solutionFilePath) ?? Directory.GetCurrentDirectory();
-            var reloadLoop = ServeCommand.RunReloadLoopAsync(changes.Reader, solutionFilePath, log, ct);
-            var watchers = ServeCommand.StartWatchers(root, solutionFilePath, changes.Writer, log);
-            log.WriteLine($"Workspace loaded in {sw.ElapsedMilliseconds}ms; watching {root}");
-            return new HotWorkspace(workspace, watchers, reloadLoop);
+            var workspace = await HotWorkspace.OpenAsync(identity, log, ct);
+            log.WriteLine($"Workspace loaded in {sw.ElapsedMilliseconds}ms; watching {identity.Path}");
+            return workspace;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

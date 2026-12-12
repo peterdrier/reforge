@@ -34,10 +34,10 @@ internal static class IncrementalWorkspaceUpdater
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     /// <summary>File names that change what MSBuild evaluates. Any one of them means a full reload.</summary>
-    private static readonly string[] BuildInputNames =
+    internal static readonly string[] BuildInputNames =
         ["Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"];
 
-    private static readonly string[] BuildInputExtensions = [".csproj", ".sln", ".slnx"];
+    private static readonly string[] BuildInputExtensions = [".csproj", ".sln", ".slnx", ".slnf"];
 
     /// <summary>
     /// Anything in a project file or Directory.Build file that can change which <c>.cs</c> files the

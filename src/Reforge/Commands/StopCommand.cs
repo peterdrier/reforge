@@ -34,6 +34,13 @@ public static class StopCommand
                 return;
             }
 
+            if (endpoint.Workspace is { } served &&
+                !WorkspaceIdentity.PathComparer.Equals(served.Path, WorkspaceIdentity.Resolve(solutionPath).Path))
+            {
+                Console.WriteLine("No running server found for the requested solution.");
+                return;
+            }
+
             try
             {
                 using var client = new TcpClient();

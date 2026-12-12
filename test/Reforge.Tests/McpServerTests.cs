@@ -245,6 +245,31 @@ public class McpServerTests
         Assert.Equal(JsonValueKind.Object, json.RootElement.ValueKind);
     }
 
+    [Fact]
+    public async Task Members_ReportsUnknownAndAmbiguousTypesAsToolErrors()
+    {
+        var frames = await ExchangeHotAsync(
+            Call(1, "reforge_members", """{"type":"NoSuchType"}"""),
+            Call(2, "reforge_members", """{"type":"User"}"""),
+            Call(3, "reforge_members", """{"type":"SampleSolution.Core.Models.User"}"""));
+
+        Assert.True(IsError(frames[0]));
+        using (var missing = JsonDocument.Parse(Text(frames[0])))
+            Assert.Equal("notFound", missing.RootElement.GetProperty("status").GetString());
+
+        Assert.True(IsError(frames[1]));
+        using (var ambiguous = JsonDocument.Parse(Text(frames[1])))
+        {
+            Assert.Equal("ambiguous", ambiguous.RootElement.GetProperty("status").GetString());
+            Assert.True(ambiguous.RootElement.GetProperty("candidates").GetArrayLength() >= 2);
+        }
+
+        Assert.False(IsError(frames[2]), Text(frames[2]));
+        using var resolved = JsonDocument.Parse(Text(frames[2]));
+        Assert.Equal("SampleSolution.Core.Models.User", resolved.RootElement.GetProperty("symbol").GetString());
+        Assert.True(resolved.RootElement.GetProperty("total").GetInt32() > 0);
+    }
+
     /// <summary>Integer, enum and boolean arguments all reach the command line as the command reads them.</summary>
     [Fact]
     public async Task ToolsCall_TranslatesTypedArgumentsIntoOptions()
@@ -457,5 +482,130 @@ public class McpServerTests
 
         Assert.Contains("Workspace loaded", log, StringComparison.Ordinal);
         Assert.Contains("shutting down", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FilteredWorkspace_KeepsScopeAcrossReloads_AndReportsFailedReloads()
+    {
+        var source = Directory.CreateTempSubdirectory("reforge-filter-").FullName;
+        try
+        {
+            foreach (var name in new[] { "Alpha", "Beta" })
+            {
+                var dir = Directory.CreateDirectory(Path.Combine(source, name)).FullName;
+                File.WriteAllText(Path.Combine(dir, name + ".csproj"),
+                    """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>""");
+                File.WriteAllText(Path.Combine(dir, "Page.cs"),
+                    $"namespace {name}; public class Page {{ public void For{name}() {{ }} }}");
+            }
+
+            var manifest = """
+                Microsoft Visual Studio Solution File, Format Version 12.00
+                Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Alpha", "Alpha\Alpha.csproj", "{11111111-1111-1111-1111-111111111111}"
+                EndProject
+                Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Beta", "Beta\Beta.csproj", "{22222222-2222-2222-2222-222222222222}"
+                EndProject
+                """;
+            File.WriteAllText(Path.Combine(source, "Both.sln"), manifest);
+            Directory.CreateDirectory(Path.Combine(source, "filters"));
+            const string filter = """{"solution":{"path":"../Both.sln","projects":["Beta/Beta.csproj"]}}""";
+            File.WriteAllText(Path.Combine(source, "filters", "Selection.slnf"), filter);
+
+            await using var tcp = await HotServerProcess.StartAsync(source, Path.Combine("filters", "Selection.slnf"));
+            var root = Path.GetDirectoryName(Path.GetDirectoryName(tcp.SolutionPath))!;
+            var psi = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                WorkingDirectory = root,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var arg in new[] { typeof(McpServer).Assembly.Location, "mcp", "--solution", tcp.SolutionPath })
+                psi.ArgumentList.Add(arg);
+
+            using var mcp = Process.Start(psi)!;
+            var stderr = mcp.StandardError.ReadToEndAsync();
+            try
+            {
+                async Task<JsonObject> SendAsync(string request)
+                {
+                    await mcp.StandardInput.WriteLineAsync(request);
+                    await mcp.StandardInput.FlushAsync();
+                    var frame = await mcp.StandardOutput.ReadLineAsync().WaitAsync(Timeout);
+                    Assert.NotNull(frame);
+                    return Assert.IsType<JsonObject>(JsonNode.Parse(frame));
+                }
+
+                async Task AssertScopeAsync(int id, string expected)
+                {
+                    var (solution, handle) = await WorkspaceHelper.OpenSolutionAsync(tcp.SolutionPath);
+                    using (handle)
+                    {
+                        Assert.Equal(expected, Assert.Single(solution.Projects).AssemblyName);
+                        var health = BuildInspector.InspectLoad(solution);
+                        Assert.Equal((0, 1, 1), (health.Failures, health.Loaded, health.Total));
+                    }
+
+                    var (exitCode, output, error) = await tcp.RelayAsync("surface-score", "--format", "json");
+                    Assert.True(exitCode == 0, $"TCP exit {exitCode}: {error}");
+                    AssertScore(output, expected);
+
+                    var response = await SendAsync(Call(id, "reforge_surface_score", """{"format":"json"}"""));
+                    Assert.False(IsError(response), Text(response));
+                    AssertScore(Text(response), expected);
+                }
+
+                await AssertScopeAsync(1, "Beta");
+                HotServerProcess.WriteAtomically(Path.Combine(root, "Beta", "Page.cs"),
+                    "namespace Beta; public class Page { public void FreshAfterSave() { } }");
+                var members = await SendAsync(Call(2, "reforge_members", """{"type":"Beta.Page"}"""));
+                Assert.False(IsError(members), Text(members));
+                Assert.Contains("FreshAfterSave", Text(members), StringComparison.Ordinal);
+                Assert.DoesNotContain("ForBeta", Text(members), StringComparison.Ordinal);
+
+                // Changing the parent triggers a full reload from the original filter.
+                HotServerProcess.WriteAtomically(Path.Combine(root, "Both.sln"), manifest + "\n");
+                await AssertScopeAsync(3, "Beta");
+                HotServerProcess.WriteAtomically(tcp.SolutionPath, filter.Replace("Beta", "Alpha", StringComparison.Ordinal));
+                await AssertScopeAsync(4, "Alpha");
+
+                HotServerProcess.WriteAtomically(tcp.SolutionPath, "{ broken");
+                var failed = await SendAsync(Call(5, "reforge_members", """{"type":"Alpha.Page"}"""));
+                Assert.True(IsError(failed));
+                Assert.Contains("Workspace reload failed", Text(failed), StringComparison.Ordinal);
+                var tcpFailure = await tcp.RelayAsync("members", "Alpha.Page");
+                Assert.Equal(1, tcpFailure.ExitCode);
+                Assert.Contains("Workspace reload failed", tcpFailure.Stderr, StringComparison.Ordinal);
+
+                HotServerProcess.WriteAtomically(tcp.SolutionPath, filter);
+                await AssertScopeAsync(6, "Beta");
+                mcp.StandardInput.Close();
+                await mcp.WaitForExitAsync().WaitAsync(Timeout);
+                Assert.True(mcp.ExitCode == 0, await stderr);
+            }
+            finally
+            {
+                if (!mcp.HasExited) mcp.Kill(entireProcessTree: true);
+                await mcp.WaitForExitAsync().WaitAsync(Timeout);
+            }
+        }
+        finally
+        {
+            Directory.Delete(source, recursive: true);
+        }
+    }
+
+    private static void AssertScore(string output, string expected)
+    {
+        using var json = JsonDocument.Parse(output);
+        var build = json.RootElement.GetProperty("build");
+        Assert.False(build.GetProperty("degraded").GetBoolean());
+        Assert.Equal(0, build.GetProperty("loadFailures").GetInt32());
+        Assert.Equal(1, build.GetProperty("projectsLoaded").GetInt32());
+        Assert.Equal(1, build.GetProperty("projectsTotal").GetInt32());
+        var group = Assert.Single(json.RootElement.GetProperty("groups").EnumerateArray());
+        Assert.Equal(expected, group.GetProperty("name").GetString());
     }
 }

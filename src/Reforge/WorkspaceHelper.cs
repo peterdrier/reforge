@@ -1,117 +1,101 @@
+using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.MSBuild;
 
 namespace Reforge;
 
+internal sealed record WorkspaceSnapshot(
+    WorkspaceIdentity Identity,
+    Solution Solution,
+    ImmutableArray<WorkspaceDiagnostic> Diagnostics,
+    ImmutableArray<string> ListedProjects)
+{
+    internal WorkspaceSnapshot WithSolution(Solution solution)
+    {
+        if (ReferenceEquals(Solution, solution)) return this;
+        var snapshot = this with { Solution = solution };
+        WorkspaceHelper.Remember(snapshot);
+        return snapshot;
+    }
+}
+
 public static class WorkspaceHelper
 {
-    /// <summary>
-    /// When set by the serve command, OpenSolutionAsync returns this solution
-    /// with a no-op disposable instead of opening a new workspace.
-    /// </summary>
-    internal static Solution? HotSolution { get; set; }
+    private static readonly ConditionalWeakTable<Solution, WorkspaceSnapshot> Snapshots = new();
+    private static readonly AsyncLocal<WorkspaceSnapshot?> CurrentSnapshot = new();
 
-    /// <summary>
-    /// The message of each failure-kind workspace diagnostic reported while this process last opened a
-    /// solution cold. Empty in hot mode. MSBuildWorkspace reports every MSBuild log item at this kind,
-    /// NuGet and SDK warnings included, so these are candidates: <see cref="BuildInspector"/> decides
-    /// which mean a project did not load.
-    /// </summary>
-    public static IReadOnlyList<string> FailureMessages => _failureMessages;
-    private static List<string> _failureMessages = new();
+    // In-memory command fixtures supply a solution without an MSBuild workspace.
+    private static readonly AsyncLocal<Solution?> InMemorySolution = new();
+    internal static Solution? HotSolution { get => InMemorySolution.Value; set => InMemorySolution.Value = value; }
 
-    /// <summary>
-    /// The path last opened cold (a .sln, .slnx or .slnf) and the <see cref="Solution.FilePath"/>
-    /// it produced. A .slnf opens as its parent .sln, so the opened path is the only record of which
-    /// projects were asked for. The pair also lets a caller tell whether the failure messages above
-    /// belong to the solution in hand or to some other open in this process.
-    /// </summary>
-    internal static (string Requested, string? SolutionFilePath)? LastOpened { get; private set; }
+    internal static WorkspaceSnapshot? SnapshotOf(Solution solution) => Snapshots.TryGetValue(solution, out var snapshot) ? snapshot : null;
+    internal static void Remember(WorkspaceSnapshot snapshot) => Snapshots.Add(snapshot.Solution, snapshot);
+
+    internal static IDisposable UseSnapshot(WorkspaceSnapshot snapshot)
+    {
+        var previous = CurrentSnapshot.Value;
+        CurrentSnapshot.Value = snapshot;
+        return new Scope(() => CurrentSnapshot.Value = previous);
+    }
+
+    private sealed class Scope(Action restore) : IDisposable
+    {
+        public void Dispose() => restore();
+    }
 
     private sealed class NoOpDisposable : IDisposable
     {
         public void Dispose() { }
     }
 
-    /// <summary>
-    /// Opens a solution and returns the Solution + a disposable handle.
-    /// In normal (cold) mode, the handle is the MSBuildWorkspace.
-    /// In hot mode (HotSolution is set), the handle is a no-op.
-    /// The caller is responsible for disposing the handle.
-    /// </summary>
-    /// <param name="solutionPath">
-    /// Explicit path to a .slnx or .sln file. If null, searches upward from CWD.
-    /// </param>
+    /// <summary>Opens the requested solution or filter. The caller owns the returned handle.</summary>
     public static async Task<(Solution solution, IDisposable handle)> OpenSolutionAsync(string? solutionPath)
     {
-        if (HotSolution is not null)
-            return (HotSolution, new NoOpDisposable());
+        if (HotSolution is { } fixture)
+            return (fixture, new NoOpDisposable());
 
-        var resolved = solutionPath ?? FindSolutionFile();
+        var hot = CurrentSnapshot.Value;
+        if (hot is not null && solutionPath is null)
+            return (hot.Solution, new NoOpDisposable());
 
-        var messages = new List<string>();
-        _failureMessages = messages;
-        LastOpened = null;
+        var identity = WorkspaceIdentity.Resolve(solutionPath);
+        if (hot is not null && hot.Identity.Matches(identity))
+            return (hot.Solution, new NoOpDisposable());
+
+        var snapshot = await LoadAsync(identity, Console.Error, CancellationToken.None);
+        return (snapshot.Solution, snapshot.Solution.Workspace);
+    }
+
+    internal static async Task<WorkspaceSnapshot> LoadAsync(
+        WorkspaceIdentity identity, TextWriter log, CancellationToken ct)
+    {
+        var listed = BuildInspector.ListedProjects(identity.Path);
         var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (Environment.GetEnvironmentVariable("REFORGE_CONFIGURATION") is { Length: > 0 } configuration)
-            properties["Configuration"] = configuration;
+        if (identity.Configuration.Length != 0)
+            properties["Configuration"] = identity.Configuration;
         var workspace = MSBuildWorkspace.Create(properties);
+        var diagnostics = new List<WorkspaceDiagnostic>();
         workspace.RegisterWorkspaceFailedHandler(e =>
         {
-            if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure)
-                lock (messages) messages.Add(e.Diagnostic.Message);
-            Console.Error.WriteLine($"workspace: {e.Diagnostic.Message}");
+            lock (diagnostics) diagnostics.Add(e.Diagnostic);
+            log.WriteLine($"workspace: {e.Diagnostic.Message}");
         });
 
         try
         {
-            var solution = await workspace.OpenSolutionAsync(resolved);
-            LastOpened = (Path.GetFullPath(resolved), solution.FilePath);
-            return (solution, workspace);
+            var solution = await workspace.OpenSolutionAsync(identity.Path, cancellationToken: ct);
+            WorkspaceSnapshot snapshot;
+            lock (diagnostics)
+                snapshot = new(identity, solution, diagnostics.ToImmutableArray(),
+                    listed is null ? default : listed.ToImmutableArray());
+            Remember(snapshot);
+            return snapshot;
         }
         catch
         {
             workspace.Dispose();
             throw;
         }
-    }
-
-    /// <summary>
-    /// Searches upward from CWD for a solution file.
-    /// Prefers .slnx over .sln. Errors if multiple candidates exist in the same directory.
-    /// </summary>
-    internal static string FindSolutionFile()
-    {
-        var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
-
-        while (dir is not null)
-        {
-            // Prefer .slnx
-            var slnxFiles = dir.GetFiles("*.slnx");
-            if (slnxFiles.Length == 1)
-                return slnxFiles[0].FullName;
-            if (slnxFiles.Length > 1)
-            {
-                var candidates = string.Join(Environment.NewLine, slnxFiles.Select(f => f.FullName));
-                throw new InvalidOperationException(
-                    $"Multiple .slnx files found in {dir.FullName}. Specify one with --solution:{Environment.NewLine}{candidates}");
-            }
-
-            // Fall back to .sln
-            var slnFiles = dir.GetFiles("*.sln");
-            if (slnFiles.Length == 1)
-                return slnFiles[0].FullName;
-            if (slnFiles.Length > 1)
-            {
-                var candidates = string.Join(Environment.NewLine, slnFiles.Select(f => f.FullName));
-                throw new InvalidOperationException(
-                    $"Multiple .sln files found in {dir.FullName}. Specify one with --solution:{Environment.NewLine}{candidates}");
-            }
-
-            dir = dir.Parent;
-        }
-
-        throw new InvalidOperationException(
-            "No .slnx or .sln file found in the current directory or any parent directory. Specify one with --solution.");
     }
 }
