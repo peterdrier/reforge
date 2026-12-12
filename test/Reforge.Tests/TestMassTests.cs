@@ -121,6 +121,45 @@ public class TestMassTests
         Assert.False(report.TestsBySection.ContainsKey("Shared"));
     }
 
+    [Fact]
+    public async Task GeneratedSibling_ChangesNeitherTestMassNorAttribution()
+    {
+        const string Handwritten = """
+            namespace Xunit { public sealed class FactAttribute : System.Attribute { } }
+            namespace Shop.Acceptance.Tests
+            {
+                public class OrderTests
+                {
+                    [Xunit.Fact]
+                    public void PlacesAnOrder() => new Shop.Ordering.OrderService().Place(2);
+                }
+            }
+
+            """;
+        const string Generated = """
+            [System.CodeDom.Compiler.GeneratedCode("fixtures", "1")]
+            public class GeneratedTests
+            {
+                [Xunit.Fact]
+                public void GuardsNumbers()
+                {
+                    Shop.Shared.Guard.NotNegative(-1);
+                    Shop.Shared.Guard.NotNegative(-2);
+                }
+            }
+            """;
+        var before = await ScoreLayered("Shop.Acceptance.Tests", Handwritten);
+        var after = await ScoreLayered("Shop.Acceptance.Tests", Handwritten + Generated);
+
+        Assert.Equal(1, before.Tests.Methods);
+        Assert.Equal(before.Tests, after.Tests);
+        Assert.Equal(before.TestsBySection["Ordering"], after.TestsBySection["Ordering"]);
+        Assert.False(after.TestsBySection.ContainsKey("Shared"));
+        var beforeTokens = Assert.IsType<TokenCensus>(before.Tokens);
+        var afterTokens = Assert.IsType<TokenCensus>(after.Tokens);
+        Assert.Equal(beforeTokens.BySection["Ordering"].Tests, afterTokens.BySection["Ordering"].Tests);
+    }
+
     [Theory]
     [InlineData("public int Both() => Shop.Shared.Guard.NotNegative(new Shop.Ordering.Order().Qty);")]  // Guard, NotNegative vs Order, Qty
     [InlineData("public void Neither() { }")]

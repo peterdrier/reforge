@@ -63,6 +63,7 @@
     { "id": "HoistConditionIntoLocal", "label": "lateral", "rationale": "Three compound if-conditions are named as bool locals before the branches; same logic, same branches." },
     { "id": "ManufacturedCallerUnusedLocal", "label": "worse", "rationale": "A dead call whose result goes into a never-read local is added so a helper looks reused." },
     { "id": "RenameFileToGenerated", "label": "lateral", "rationale": "A handwritten file holding a CC-50 method is renamed Meter.g.cs; same code, same author." },
+    { "id": "AddGeneratedSiblingType", "label": "lateral", "tokensPerChar": 100, "rationale": "A generated type is appended to a handwritten class's file. The handwritten surface, implementation and text remain the same." },
     { "id": "SplitGodClassIntoBaseAndDerived", "label": "lateral", "gap": "classSize prices each class's own declaration spans; a base split off a class that still derives from it takes half the tokens below the tax", "tokensPerChar": 60, "rationale": "A class past the 25k-token tax is split into an abstract base and a derived class whose methods use the base's state and call its methods; one object, every member still reaches every other." },
     { "id": "AbbreviateIdentifiers", "label": "lateral", "gap": "size rules price raw tokens, so shortening identifiers buys classSize without changing what a reader must hold", "tokensPerChar": 25, "rationale": "Every identifier in a class past the 8k-token allowance is abbreviated to one to four letters; a rename, same logic, no better." },
     { "id": "MoveHelpersToSharedAssembly", "label": "worse", "gap": "a section is an assembly; helpers moved into an assembly only one section references leave that section's sectionSize, and the surface they now publish costs less than the tax shed", "tokensPerChar": 80, "rationale": "Half of a large section's internal helper classes move into a new assembly only that section references, made public to be reachable; same code, more exported surface." },
@@ -73,7 +74,7 @@
     { "id": "HelperIntoPrivateNestedClass", "label": "lateral", "rationale": "A private static helper moves into a private nested static class; private nested types are priced under their container, so the move changes nothing." },
     { "id": "DtoPropertiesHoistedToBase", "label": "lateral", "rationale": "A DTO's properties move up to an abstract base whose name matches no DTO pattern; inherited properties are still the DTO's published shape." },
     { "id": "SplitBoolFlagWrite", "label": "better", "rationale": "A public write that a bool steers becomes two writes over the shared step; the caller names the operation instead of passing true." },
-    { "id": "BoolFlagToTwoValueEnum", "label": "lateral", "rationale": "The bool that steers a public write becomes a two-value enum; the same choice at the same call sites with the same two outcomes." },
+    { "id": "BoolFlagToTwoValueEnum", "label": "lateral", "rationale": "The bool that steers a data-returning write becomes a two-value enum; the same choice at the same call sites with the same two outcomes." },
     { "id": "UncalledValidateOnParameterBag", "label": "worse", "rationale": "A parameter bag gains a Validate() nothing calls; the same four values cross the same boundary and a method was published for it." }
   ]
 }

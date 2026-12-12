@@ -26,33 +26,17 @@ public sealed partial class SurfaceScoreEngine
         if (dispW == 0 && mmpW == 0 && flagsW == 0) return;
 
         // For interface propagation: where does each classified type live, and what file.
-        var groupByType = new Dictionary<string, (string Group, string File)>(StringComparer.Ordinal);
-        foreach (var ct2 in classified)
-            groupByType[ct2.Type.ToDisplayString()] = (ct2.Group, ct2.File);
+        var interfaces = classified.Where(c => c.Type.TypeKind == TypeKind.Interface)
+            .ToDictionary(c => SolutionClassifier.TypeKey(c.Type), StringComparer.Ordinal);
 
         foreach (var c in classified)
         {
             if (c.Type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
             // Pure data carriers (DTOs) have no implementation to score.
             if (c.Tags.Contains("dto") && LooksLikeDataCarrier(c.Type, analyzedAssemblies)) continue;
-            // Generated code (EF migrations, *.g.cs/*.Designer.cs) is not developer-controlled
-            // implementation complexity — counting its huge Up()/Down() methods would swamp the
-            // internal axis with noise that's also stable across commits (useless to the gate).
-            //
-            // Per declaration, not once from the primary file: a partial type spans files, which one
-            // is primary is Roslyn's declaration order, and filtering on it charged the generated
-            // half or skipped the handwritten one depending on that order. Matches SectionMetrics.
-            var handwritten = HandwrittenDeclarations(c.Type, ct);
-            if (handwritten.Count == 0) continue;
-
-            foreach (var member in c.Type.GetMembers())
+            foreach (var m in MethodBehaviourAnalyzer.SourceMethods(c.Type))
             {
-                if (member is not IMethodSymbol m) continue;
-                if (m.MethodKind != MethodKind.Ordinary) continue;
-                if (m.AssociatedSymbol is not null) continue;
-                if (m.IsImplicitlyDeclared) continue;
-
-                var syntax = GetMethodSyntax(m, ct);
+                var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct, handwrittenOnly: true);
                 if (syntax is null) continue;
 
                 // Locate on the declaration that scored. For a partial method the symbol's own
@@ -62,20 +46,22 @@ public sealed partial class SurfaceScoreEngine
                 // Dispatcher / flags are surface-level smells — only public-ish methods.
                 bool surfaceMethod = m.DeclaredAccessibility
                     is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal;
-                if (!surfaceMethod) continue;
+                bool explicitImplementation = m.MethodKind == MethodKind.ExplicitInterfaceImplementation;
+                if (!surfaceMethod && !explicitImplementation) continue;
                 if (IsAllowedDispatcherMethod(c.Type, m)) continue;
                 if (HasAllowedShapeParam(m)) continue;
 
                 // A read is exempt from the mode and flags rules: a selector steering a projection
                 // is fine. It is not exempt from the structural rule: a read whose arms are
                 // operations of their own is separate getters behind one door.
-                bool mutation = ImplementationComplexity.IsMutation(m, syntax);
+                bool mutation = behaviour.IsWrite(m);
                 if (solution.GetDocument(syntax.SyntaxTree) is not { } doc) continue;
                 var model = await doc.GetSemanticModelAsync(ct);
                 if (model is null) continue;
                 var d = ImplementationComplexity.AnalyzeDispatcher(m, syntax, model);
                 if (!mutation && !d.Fires) continue;
-                bool genericVerb = ImplementationComplexity.IsGenericVerb(m.Name);
+                var name = m.ExplicitInterfaceImplementations.FirstOrDefault()?.Name ?? m.Name;
+                bool genericVerb = ImplementationComplexity.IsGenericVerb(name);
                 bool stateEngine = ImplementationComplexity.LooksLikeStateEngine(m, syntax, model);
                 bool structuralFired = false;
                 // [Flags] enums are excluded: flagsControlFlow owns that smell, and a flags argument
@@ -100,11 +86,11 @@ public sealed partial class SurfaceScoreEngine
                         + d.InlineArms * countW - d.NestingRelief * complexityW;
                     var selector = typedSelector ? $" on {string.Join("/", modeParams)}" : "";
                     var kind = mutation ? "dispatch" : "read dispatch";
-                    var detail = $"{m.Name} ({d.ArmCount}-arm {kind}{selector}; each arm is an operation of its own)";
-                    AddEntry(report, c.Group, "actionDispatcher", pts, m, file, line, detail);
+                    var detail = $"{name} ({d.ArmCount}-arm {kind}{selector}; each arm is an operation of its own)";
+                    if (surfaceMethod) AddEntry(report, c.Group, "actionDispatcher", pts, m, file, line, detail);
                     // A structural dispatcher declared on an interface is a contractual smell, not
                     // just an implementation one — bill the interface method too.
-                    PropagateDispatcherToInterfaces(report, c.Type, m, "actionDispatcher", pts, detail, groupByType);
+                    PropagateDispatcherToInterfaces(report, c.Type, m, "actionDispatcher", pts, detail, interfaces);
                     structuralFired = true;
                 }
 
@@ -118,11 +104,11 @@ public sealed partial class SurfaceScoreEngine
                 {
                     // One selector costs what a flag steering the same write does, so trading a
                     // bool for a three-value enum is not a way out of either charge.
-                    int basePts = 15 + 5 * modes.Count + (genericVerb ? 10 : 0);
+                    int basePts = _config.BooleanParameterWritePoints + 5 * (modes.Count - 1) + (genericVerb ? 10 : 0);
                     int pts = basePts * mmpW;
-                    var detail = $"{m.Name} ({string.Join("/", modes)} mode/action param)";
-                    AddEntry(report, c.Group, "mutationModeParameter", pts, m, file, line, detail);
-                    PropagateDispatcherToInterfaces(report, c.Type, m, "mutationModeParameter", pts, detail, groupByType);
+                    var detail = $"{name} ({string.Join("/", modes)} mode/action param)";
+                    if (surfaceMethod) AddEntry(report, c.Group, "mutationModeParameter", pts, m, file, line, detail);
+                    PropagateDispatcherToInterfaces(report, c.Type, m, "mutationModeParameter", pts, detail, interfaces);
                 }
 
                 if (flagsW != 0)
@@ -134,8 +120,11 @@ public sealed partial class SurfaceScoreEngine
                         // so it costs what that bool would: packing flags and unpacking them are
                         // the same design and price the same.
                         int basePts = _config.BooleanParameterWritePoints * flagTests;
-                        AddEntry(report, c.Group, "flagsControlFlow", basePts * flagsW, m, file, line,
-                            $"{m.Name} ({flagTests} flag tests)");
+                        var detail = $"{name} ({flagTests} flag tests)";
+                        if (surfaceMethod)
+                            AddEntry(report, c.Group, "flagsControlFlow", basePts * flagsW, m, file, line, detail);
+                        else
+                            PropagateDispatcherToInterfaces(report, c.Type, m, "flagsControlFlow", basePts * flagsW, detail, interfaces);
                     }
                 }
             }
@@ -165,43 +154,15 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     private void PropagateDispatcherToInterfaces(ScoreReport report, INamedTypeSymbol implType,
         IMethodSymbol implMethod, string rule, int points, string detail,
-        Dictionary<string, (string Group, string File)> groupByType)
+        Dictionary<string, ClassifiedType> interfaces)
     {
-        foreach (var iface in implType.AllInterfaces)
+        foreach (var implemented in MethodBehaviourAnalyzer.ImplementedInterfaceMethods(implType, implMethod))
         {
-            if (!groupByType.TryGetValue(iface.ToDisplayString(), out var info)) continue;
-            foreach (var im in iface.GetMembers().OfType<IMethodSymbol>())
-            {
-                if (im.Name != implMethod.Name) continue;
-                var impl = implType.FindImplementationForInterfaceMember(im);
-                if (!SymbolEqualityComparer.Default.Equals(impl, implMethod)) continue;
-
-                var iloc = im.Locations.FirstOrDefault(l => l.IsInSource);
-                string file; int line;
-                if (iloc is not null)
-                {
-                    var ls = iloc.GetLineSpan();
-                    file = LocationHelper.NormalizePath(ls.Path, _solutionDirectory);
-                    line = ls.StartLinePosition.Line + 1;
-                }
-                else { file = info.File; line = 0; }
-                AddEntry(report, info.Group, rule, points, im, file, line, detail);
-            }
+            var im = implemented.OriginalDefinition;
+            if (!interfaces.TryGetValue(SolutionClassifier.TypeKey(im.ContainingType), out var info)) continue;
+            var (file, line) = LocateMember(GeneratedCode.HandwrittenLocation(im), info);
+            AddEntry(report, info.Group, rule, points, im, file, line, detail);
         }
-    }
-
-    /// <summary>Declarations in files a developer wrote. Empty only when every declaration is generated.</summary>
-    private static List<Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax> HandwrittenDeclarations(
-        INamedTypeSymbol type, CancellationToken ct)
-    {
-        var declarations = new List<Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax>();
-        foreach (var r in type.DeclaringSyntaxReferences)
-        {
-            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
-            if (r.GetSyntax(ct) is Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax tds)
-                declarations.Add(tds);
-        }
-        return declarations;
     }
 
     private (string File, int Line) LocateDeclaration(SyntaxNode declaration, ClassifiedType fallback)
@@ -213,23 +174,6 @@ public sealed partial class SurfaceScoreEngine
             _ => declaration.GetLocation()
         };
         return LocateMember(identifier, fallback);
-    }
-
-    /// <summary>
-    /// The first declaration in a handwritten file; null when the method is only generated. Resolves
-    /// <c>PartialImplementationPart</c> first, as <c>SectionMetricsAnalyzer</c> does: for a partial
-    /// method <c>GetMembers</c> hands back the defining part, whose declaration may be the generated
-    /// half while the body a developer wrote lives in the other one.
-    /// </summary>
-    private static Microsoft.CodeAnalysis.CSharp.Syntax.BaseMethodDeclarationSyntax? GetMethodSyntax(IMethodSymbol m, CancellationToken ct)
-    {
-        foreach (var r in (m.PartialImplementationPart ?? m).DeclaringSyntaxReferences)
-        {
-            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
-            if (r.GetSyntax(ct) is Microsoft.CodeAnalysis.CSharp.Syntax.BaseMethodDeclarationSyntax bm)
-                return bm;
-        }
-        return null;
     }
 
     private bool IsAllowedDispatcherMethod(INamedTypeSymbol type, IMethodSymbol m)

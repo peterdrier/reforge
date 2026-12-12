@@ -35,7 +35,7 @@ public sealed partial class SurfaceScoreEngine
                 if (m.DeclaredAccessibility != Accessibility.Public) continue;
                 if (GeneratedCode.IsGenerated(m)) continue;
 
-                var loc = m.Locations.FirstOrDefault(l => l.IsInSource);
+                var loc = GeneratedCode.HandwrittenLocation(m);
                 var (file, line) = LocateMember(loc, c);
 
                 // Param-count overflow (after 2).
@@ -82,11 +82,11 @@ public sealed partial class SurfaceScoreEngine
         foreach (var c in classified)
         {
             if (c.Type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
-            foreach (var m in c.Type.GetMembers().OfType<IMethodSymbol>())
+            foreach (var m in MethodBehaviourAnalyzer.SourceMethods(c.Type))
             {
-                if (m.MethodKind != MethodKind.Ordinary || m.IsImplicitlyDeclared) continue;
                 if (!m.Parameters.Any(p => ImplementationComplexity.IsFlagType(p.Type)) || !behaviour.IsWrite(m)) continue;
-                if (GetMethodSyntax(m, ct) is not { } syntax || solution.GetDocument(syntax.SyntaxTree) is not { } doc) continue;
+                if (SectionMetricsAnalyzer.MethodSyntax(m, ct, handwrittenOnly: true) is not { } syntax
+                    || solution.GetDocument(syntax.SyntaxTree) is not { } doc) continue;
                 if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
 
                 var steering = ImplementationComplexity.SteeringParameters(m, syntax, model);
@@ -95,9 +95,8 @@ public sealed partial class SurfaceScoreEngine
                 if (ordinals.Count == 0) continue;
 
                 foreach (var ordinal in ordinals) flags.Add((MethodBehaviourMap.Key(m), ordinal));
-                foreach (var im in c.Type.AllInterfaces.SelectMany(i => i.GetMembers()).OfType<IMethodSymbol>())
-                    if (SymbolEqualityComparer.Default.Equals(c.Type.FindImplementationForInterfaceMember(im), m))
-                        foreach (var ordinal in ordinals) flags.Add((MethodBehaviourMap.Key(im), ordinal));
+                foreach (var im in MethodBehaviourAnalyzer.ImplementedInterfaceMethods(c.Type, m))
+                    foreach (var ordinal in ordinals) flags.Add((MethodBehaviourMap.Key(im), ordinal));
             }
         }
         return flags;
@@ -160,7 +159,8 @@ public sealed partial class SurfaceScoreEngine
         // Public fields carry a bag's values exactly as public properties do.
         var publicProps = n.GetMembers()
             .Count(m => m.DeclaredAccessibility == Accessibility.Public
-                && m is IPropertySymbol || m is IFieldSymbol { DeclaredAccessibility: Accessibility.Public, IsStatic: false, IsConst: false, IsImplicitlyDeclared: false });
+                && (m is IPropertySymbol or IFieldSymbol { IsStatic: false, IsConst: false, IsImplicitlyDeclared: false })
+                && !GeneratedCode.IsGenerated(m));
         return publicProps >= 4 && n.Name.EndsWith("Options", StringComparison.Ordinal)
             || publicProps >= 6;
     }
