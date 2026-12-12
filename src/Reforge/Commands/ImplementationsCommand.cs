@@ -17,7 +17,7 @@ public static class ImplementationsCommand
             var symbolQuery = parseResult.GetValue(interfaceArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("implementations", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("implementations", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol)

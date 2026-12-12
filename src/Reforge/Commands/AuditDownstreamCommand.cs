@@ -27,7 +27,7 @@ public static class AuditDownstreamCommand
             var symbolQuery = parseResult.GetValue(typeArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("audit-downstream", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("audit-downstream", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol || typeSymbol.TypeKind != TypeKind.Class)

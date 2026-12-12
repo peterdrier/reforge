@@ -28,7 +28,7 @@ public static class CallChainCommand
             var maxDepth = parseResult.GetValue(depthOption);
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("call-chain", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("call-chain", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not IMethodSymbol methodSymbol)

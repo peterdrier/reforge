@@ -17,7 +17,7 @@ public static class CallersCommand
             var symbolQuery = parseResult.GetValue(methodArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("callers", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("callers", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not IMethodSymbol methodSymbol)

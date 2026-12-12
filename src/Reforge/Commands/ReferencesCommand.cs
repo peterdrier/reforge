@@ -17,7 +17,7 @@ public static class ReferencesCommand
             var symbolQuery = parseResult.GetValue(symbolArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("references", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("references", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     var refs = await SymbolFinder.FindReferencesAsync(symbol, solution, cancellationToken);

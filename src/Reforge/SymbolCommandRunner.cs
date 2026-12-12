@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Microsoft.CodeAnalysis;
 
 namespace Reforge;
@@ -20,10 +21,30 @@ internal abstract record SymbolResolution
             : $"Symbol '{Query}' not found.";
     }
 
-    public sealed record Ambiguous(string Query, IReadOnlyList<ISymbol> Candidates) : Failed(Query)
+    internal sealed record Candidate(string Symbol, string Project, string? File, int? Line);
+
+    public sealed record Ambiguous(string Query, IReadOnlyList<ISymbol> Candidates, Solution Solution) : Failed(Query)
     {
-        public override string Message =>
-            $"Ambiguous symbol '{Query}'. Candidates: {string.Join(", ", Candidates.Select(s => s.ToDisplayString()))}";
+        internal IEnumerable<Candidate> Details => Candidates.Select(s =>
+        {
+            var location = s.Locations.FirstOrDefault(l => l.IsInSource)?.GetLineSpan();
+            var file = location?.Path is { Length: > 0 } path
+                ? LocationHelper.NormalizePath(path, LocationHelper.GetSolutionDirectory(Solution))
+                : null;
+            return new Candidate(s.ToDisplayString(), SymbolResolver.ProjectOf(Solution, s),
+                file, location?.StartLinePosition.Line + 1);
+        });
+
+        public override string Message
+        {
+            get
+            {
+                var details = Details.ToList();
+                var repeated = details.Select(d => d.Symbol).Distinct().Count() != details.Count;
+                var names = details.Select(d => repeated ? $"{d.Project}::{d.Symbol} ({d.File}:{d.Line})" : d.Symbol);
+                return $"Ambiguous symbol '{Query}'. Candidates: {string.Join(", ", names)}";
+            }
+        }
     }
 
     /// <summary>Resolves a query to one symbol. Writes nothing, so any caller can report the failure.</summary>
@@ -43,7 +64,7 @@ internal abstract record SymbolResolution
         var preferred = prefer is null ? [] : symbols.Where(prefer).ToList();
         return preferred.Count == 1
             ? new Found(preferred[0])
-            : new Ambiguous(query, symbols);
+            : new Ambiguous(query, symbols, solution);
     }
 }
 
@@ -57,7 +78,7 @@ internal static class SymbolCommandRunner
     /// Receives the solution, the symbol and the solution directory; writes the command's output and
     /// returns the result count to log.
     /// </param>
-    public static async Task RunAsync(
+    public static async Task<int> RunAsync(
         string command,
         string? solutionPath,
         string query,
@@ -79,7 +100,17 @@ internal static class SymbolCommandRunner
                     count = await body(solution, found.Symbol, LocationHelper.GetSolutionDirectory(solution));
                     break;
                 case SymbolResolution.Failed failed:
-                    OutputFormatter.WriteMessage(command, failed.Message, format);
+                    if (format == OutputFormat.Json)
+                        Console.WriteLine(JsonSerializer.Serialize(new
+                        {
+                            command, query,
+                            status = failed is SymbolResolution.Ambiguous ? "ambiguous" : "notFound",
+                            message = failed.Message,
+                            candidates = (failed as SymbolResolution.Ambiguous)?.Details,
+                            suggestions = (failed as SymbolResolution.NotFound)?.Suggestions
+                        }, OutputFormatter.JsonOptionsIgnoreNull));
+                    else
+                        OutputFormatter.WriteMessage(command, failed.Message, format);
                     if (failed is SymbolResolution.Ambiguous ambiguous)
                         loggedQuery = $"{query} (ambiguous, {ambiguous.Candidates.Count} candidates)";
                     break;
@@ -87,6 +118,7 @@ internal static class SymbolCommandRunner
 
             sw.Stop();
             Telemetry.Log(command, loggedQuery, count, sw.ElapsedMilliseconds);
+            return resolution is SymbolResolution.Found ? 0 : 1;
         }
     }
 }
