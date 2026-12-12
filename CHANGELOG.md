@@ -2,7 +2,7 @@
 
 What changed and why. Newest first.
 
-## Unreleased
+## v0.38.0 - Safer edits, workspace refresh, and scoring version 7
 
 - Transforms refuse incomplete loads and unsafe edits, preserve unrelated temporary files and conditional project references, and check for silent binding changes. New disk tests run the edited program in Debug and Release.
 - TCP protocol 3 and MCP share workspace loading and refresh. Symbol queries reuse a snapshot inventory, accept project-qualified names and exit 1 on missing or ambiguous symbols. Filtering health preserves whole-solution coupling.
