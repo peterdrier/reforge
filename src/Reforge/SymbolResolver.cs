@@ -19,8 +19,11 @@ public static class SymbolResolver
             return [];
 
         var separator = symbolQuery.IndexOf("::", StringComparison.Ordinal);
-        var project = separator > 0 ? symbolQuery[..separator] : null;
+        var project = separator > 0 && !symbolQuery.StartsWith("global::", StringComparison.Ordinal)
+            ? symbolQuery[..separator] : null;
         if (project is not null) symbolQuery = symbolQuery[(separator + 2)..];
+        var global = symbolQuery.StartsWith("global::", StringComparison.Ordinal);
+        if (global) symbolQuery = symbolQuery["global::".Length..];
 
         var allSymbols = await InventoryAsync(solution);
 
@@ -32,7 +35,7 @@ public static class SymbolResolver
             var memberPart = symbolQuery[(dotIndex + 1)..];
 
             // Try as Type.Member
-            var typeMatches = MatchSymbols(solution, allSymbols, typePart, project);
+            var typeMatches = MatchSymbols(solution, allSymbols, typePart, project, global);
             var memberResults = new List<ISymbol>();
             foreach (var type in typeMatches.OfType<INamedTypeSymbol>())
             {
@@ -45,7 +48,7 @@ public static class SymbolResolver
                 return Deduplicate(solution, memberResults);
         }
 
-        return MatchSymbols(solution, allSymbols, symbolQuery, project);
+        return Deduplicate(solution, MatchSymbols(solution, allSymbols, symbolQuery, project, global));
     }
 
     /// <summary>
@@ -70,8 +73,21 @@ public static class SymbolResolver
     // compilations go once the last request using that snapshot has completed.
     private static readonly ConditionalWeakTable<Solution, Lazy<Task<List<ISymbol>>>> Inventories = new();
 
-    internal static Task<List<ISymbol>> InventoryAsync(Solution solution) =>
-        Inventories.GetValue(solution, static s => new(() => CollectAllSymbolsAsync(s))).Value;
+    internal static Task<List<ISymbol>> InventoryAsync(Solution solution)
+    {
+        static Lazy<Task<List<ISymbol>>> Create(Solution key) => new(() => CollectAllSymbolsAsync(key));
+        var entry = Inventories.GetValue(solution, Create);
+        if (entry.Value is not { IsFaulted: true } and not { IsCanceled: true }) return entry.Value;
+
+        // A transient compilation failure must not poison the lifetime of a hot snapshot.
+        lock (Inventories)
+        {
+            if (Inventories.TryGetValue(solution, out var current) && ReferenceEquals(current, entry))
+                Inventories.Remove(solution);
+            entry = Inventories.GetValue(solution, Create);
+        }
+        return entry.Value;
+    }
 
     internal static string ProjectOf(Solution solution, ISymbol symbol)
     {
@@ -84,6 +100,8 @@ public static class SymbolResolver
 
     private static bool ProjectMatches(Solution solution, ISymbol symbol, string requested)
     {
+        if (!symbol.Locations.Any(l => l.IsInSource))
+            return symbol.ContainingAssembly?.Name.Equals(requested, StringComparison.Ordinal) == true;
         var project = ProjectOf(solution, symbol);
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         return project.Equals(requested.Replace('\\', '/'), comparison)
@@ -129,7 +147,7 @@ public static class SymbolResolver
                     // Also collect members so Type.Member resolution works
                     foreach (var m in type.GetMembers())
                     {
-                        if (m.CanBeReferencedByName && seen.Add(m))
+                        if ((m.CanBeReferencedByName || IsExplicitImplementation(m)) && seen.Add(m))
                             results.Add(m);
                     }
                     break;
@@ -137,39 +155,76 @@ public static class SymbolResolver
         }
     }
 
+    private static bool IsExplicitImplementation(ISymbol symbol) => symbol is
+        IMethodSymbol { MethodKind: MethodKind.ExplicitInterfaceImplementation }
+        or IPropertySymbol { ExplicitInterfaceImplementations.Length: > 0 }
+        or IEventSymbol { ExplicitInterfaceImplementations.Length: > 0 };
+
     /// <summary>
     /// Matches collected symbols against a query string.
     /// If the query contains '.', tries qualified name matching.
     /// Otherwise matches by simple Name.
     /// </summary>
-    private static IReadOnlyList<ISymbol> MatchSymbols(Solution solution, List<ISymbol> allSymbols, string query, string? project)
+    private static List<ISymbol> MatchSymbols(Solution solution, List<ISymbol> allSymbols, string query, string? project, bool global)
     {
-        bool InScope(ISymbol symbol) => project is null ||
-            (symbol.Locations.Any(l => l.IsInSource) && ProjectMatches(solution, symbol, project));
+        bool InScope(ISymbol symbol) => project is null || ProjectMatches(solution, symbol, project);
 
-        if (query.Contains('.'))
+        if (global || query.Contains('.'))
         {
             // Restrict ordinary qualified names before formatting. Keep the full
             // search for signatures and constructed types that don't end in a Name.
             var tail = query[(query.LastIndexOf('.') + 1)..];
             var simple = tail.All(c => char.IsLetterOrDigit(c) || c == '_');
+            var suffix = "." + tail;
             var exact = new List<ISymbol>();
             var partial = new List<ISymbol>();
             foreach (var symbol in allSymbols)
             {
-                if (simple && symbol.Name != tail) continue;
+                if (simple && symbol.Name != tail && !symbol.Name.EndsWith(suffix, StringComparison.Ordinal)) continue;
                 var display = symbol.ToDisplayString();
+                if (simple && IsExplicitImplementation(symbol) && display.IndexOf('(') is var open && open >= 0)
+                    display = display[..open];
                 if (display == query && InScope(symbol)) exact.Add(symbol);
-                else if (display.EndsWith("." + query, StringComparison.Ordinal) && InScope(symbol)) partial.Add(symbol);
+                else if (!global && display.EndsWith("." + query, StringComparison.Ordinal) && InScope(symbol)) partial.Add(symbol);
             }
-            return Deduplicate(solution, exact.Count > 0 ? exact : partial);
+            return exact.Count > 0 ? exact : partial;
         }
 
         // Simple name match
-        var matches = allSymbols
+        return allSymbols
             .Where(s => s.Name == query && InScope(s))
             .ToList();
-        return Deduplicate(solution, matches);
+    }
+
+    // The core library supplying System.Object can be System.Runtime, netstandard
+    // or mscorlib in different projects. Preserve unrelated metadata identities.
+    private static bool IsCoreLibrarySymbol(ISymbol symbol) =>
+        symbol.Locations.Any(l => l.IsInMetadata) &&
+        symbol.ContainingAssembly?.GetTypeByMetadataName("System.Object")?.SpecialType == SpecialType.System_Object;
+
+    private static async Task<IEnumerable<INamedTypeSymbol>> FrameworkViewsAsync(
+        Solution solution, INamedTypeSymbol type, string query)
+    {
+        if ((query.Contains("::", StringComparison.Ordinal) && !query.StartsWith("global::", StringComparison.Ordinal))
+            || !IsCoreLibrarySymbol(type))
+            return [type];
+
+        var display = type.ToDisplayString();
+        return (await InventoryAsync(solution)).OfType<INamedTypeSymbol>()
+            .Where(s => s.Name == type.Name && s.ToDisplayString() == display && IsCoreLibrarySymbol(s))
+            .DistinctBy(s => s.ContainingAssembly.Identity);
+    }
+
+    // Roslyn's hierarchy searches use the defining assembly. Searching only the
+    // first framework view can silently drop implementations in other targets.
+    internal static async Task<List<INamedTypeSymbol>> FindRelatedTypesAsync(
+        Solution solution, INamedTypeSymbol type, string query,
+        Func<INamedTypeSymbol, Task<IEnumerable<INamedTypeSymbol>>> search)
+    {
+        var matches = new List<INamedTypeSymbol>();
+        foreach (var view in await FrameworkViewsAsync(solution, type, query))
+            matches.AddRange(await search(view));
+        return matches.Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default).ToList();
     }
 
     /// <summary>
@@ -184,7 +239,7 @@ public static class SymbolResolver
         var result = new List<ISymbol>();
         foreach (var s in symbols.OrderByDescending(s => s.Locations.Any(l => l.IsInSource)))
         {
-            var assembly = s.ContainingAssembly?.Name ?? "";
+            var assembly = IsCoreLibrarySymbol(s) ? "" : s.ContainingAssembly?.Name ?? "";
             var display = s.ToDisplayString();
             var firstView = assemblies.Add((assembly, s.Kind, display));
             if (!s.Locations.Any(l => l.IsInSource))

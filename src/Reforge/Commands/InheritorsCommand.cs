@@ -27,20 +27,10 @@ public static class InheritorsCommand
                         return 0;
                     }
 
-                    // Use the appropriate SymbolFinder API based on whether this is an interface or class
-                    List<INamedTypeSymbol> derivedTypes;
-                    if (typeSymbol.TypeKind == TypeKind.Interface)
-                    {
-                        var implementations = await SymbolFinder.FindImplementationsAsync(
-                            typeSymbol, solution, cancellationToken: cancellationToken);
-                        derivedTypes = implementations.OfType<INamedTypeSymbol>().ToList();
-                    }
-                    else
-                    {
-                        var derived = await SymbolFinder.FindDerivedClassesAsync(
-                            typeSymbol, solution, cancellationToken: cancellationToken);
-                        derivedTypes = derived.ToList();
-                    }
+                    var derivedTypes = await SymbolResolver.FindRelatedTypesAsync(solution, typeSymbol, symbolQuery,
+                        view => view.TypeKind == TypeKind.Interface
+                            ? SymbolFinder.FindImplementationsAsync(view, solution, cancellationToken: cancellationToken)
+                            : SymbolFinder.FindDerivedClassesAsync(view, solution, cancellationToken: cancellationToken));
 
                     // Build result entries from the declaration locations of each derived type
                     var entries = new List<ResultEntry>();

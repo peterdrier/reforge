@@ -41,7 +41,8 @@ internal abstract record SymbolResolution
             {
                 var details = Details.ToList();
                 var repeated = details.Select(d => d.Symbol).Distinct().Count() != details.Count;
-                var names = details.Select(d => repeated ? $"{d.Project}::{d.Symbol} ({d.File}:{d.Line})" : d.Symbol);
+                var names = details.Select(d => !repeated ? d.Symbol :
+                    $"{d.Project}::{d.Symbol}" + (d.File is null ? "" : $" ({d.File}:{d.Line})"));
                 return $"Ambiguous symbol '{Query}'. Candidates: {string.Join(", ", names)}";
             }
         }

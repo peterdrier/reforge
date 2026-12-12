@@ -27,8 +27,8 @@ public static class ImplementationsCommand
                         return 0;
                     }
 
-                    var implementations = await SymbolFinder.FindImplementationsAsync(
-                        typeSymbol, solution, cancellationToken: cancellationToken);
+                    var implementations = await SymbolResolver.FindRelatedTypesAsync(solution, typeSymbol, symbolQuery,
+                        view => SymbolFinder.FindImplementationsAsync(view, solution, cancellationToken: cancellationToken));
 
                     // Each implementation is an ISymbol — get its primary declaration location
                     var implList = implementations
