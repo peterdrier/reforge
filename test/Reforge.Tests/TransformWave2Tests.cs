@@ -289,6 +289,40 @@ public class TransformWave2Tests
     }
 
     [Fact]
+    public async Task NarrowInterface_PreservesInterfaceDispatchAndInferredTypeArguments()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Consumer.cs", """
+            namespace App;
+            public interface IRead { int Get(); }
+            public interface IWide { int Get(); void Put(); }
+            public interface IRepo : IRead { void Put(); }
+            public class Store : IWide, IRead
+            {
+                int IWide.Get() => 1;
+                int IRead.Get() => 2;
+                public void Put() {}
+            }
+            public class Consumer(IWide store)
+            {
+                public int Read() => store.Get();
+            }
+            public class GenericConsumer(IRepo repo)
+            {
+                private static string Identify<T>(T value) => typeof(T).Name;
+                public string Read() => Identify(repo);
+            }
+            """)]));
+        var original = box.Bytes("App", "Consumer.cs");
+        foreach (var (consumer, from) in new[] { ("Consumer", "IWide"), ("GenericConsumer", "IRepo") })
+        {
+            var report = await RunAsync(box, s => NarrowInterfaceCommand.PlanAsync(s, consumer, from, "IRead", Ct), apply: true);
+            Assert.False(report.Applied);
+            Assert.Contains("would bind to", report.Message);
+            Assert.Equal(original, box.Bytes("App", "Consumer.cs"));
+        }
+    }
+
+    [Fact]
     public async Task NarrowInterface_Refusals()
     {
         using var box = await Sandbox.CreateAsync(Contracts(), Core(), new SandboxProject("App", [("Idle.cs", """
@@ -873,6 +907,27 @@ public class TransformWave2Tests
         Assert.True(report.Applied, report.Message);
         Assert.Contains("#if ENABLED", box.Read("App", "Destination.cs"));
         Assert.Contains("Destination.Pick()", box.Read("App", "Caller.cs"));
+        Assert.Empty(await box.ReloadErrorsAsync());
+    }
+
+    [Fact]
+    public async Task MoveMethod_CannotCrossAConditionalBoundaryEvenWithoutCallers()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Source.cs", """
+            #if !OTHER_BUILD
+            public static class Source { public static int Pick() => 5; }
+            public static class Within { }
+            #endif
+            public static class Outside { public static int Neighbor() => 9; }
+            """)]));
+        var original = box.Bytes("App", "Source.cs");
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Pick", "Outside", Ct), apply: true);
+        Assert.False(report.Applied);
+        Assert.Contains("conditional compilation boundary", report.Message);
+        Assert.Equal(original, box.Bytes("App", "Source.cs"));
+
+        var safe = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Pick", "Within", Ct), apply: true);
+        Assert.True(safe.Applied, safe.Message);
         Assert.Empty(await box.ReloadErrorsAsync());
     }
 

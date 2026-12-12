@@ -351,7 +351,13 @@ public static class MoveMethodCommand
         /// <summary>Reparse the edited file with its own defines so moved trivia cannot carry stale active branches.</summary>
         public async Task<string?> ConditionalCompilationRefusalAsync(Solution after)
         {
-            if (!Directives(Declaration).Any()) return null;
+            // AddMembers inserts just before the closing brace's leading trivia.
+            // An enclosing #if can change the method's availability even when
+            // there is no directive inside the method and no caller in that build.
+            var sourceBranch = EnclosingBranch(Declaration.SyntaxTree, Declaration.SpanStart);
+            var targetBranch = EnclosingBranch(TargetDeclaration.SyntaxTree, TargetDeclaration.CloseBraceToken.FullSpan.Start);
+            if (sourceBranch != targetBranch)
+                return "the move would cross a conditional compilation boundary.";
 
             var document = after.GetDocument(TargetDocument.Id)!;
             var root = (await document.GetSyntaxRootAsync(ct))!;
@@ -366,24 +372,43 @@ public static class MoveMethodCommand
                 var parsed = await CSharpSyntaxTree.ParseText(text, (CSharpParseOptions?)targetView.Project.ParseOptions,
                     targetView.FilePath ?? "", ct).GetRootAsync(ct);
                 var destination = At(parsed, moved.SpanStart);
-                if (destination is null)
-                    return "preprocessor directives would change the active code in the destination file.";
-
                 var sameProject = sourceViews.FirstOrDefault(d => d.Project.Id == targetView.Project.Id);
                 foreach (var sourceView in sameProject is null ? sourceViews : [sameProject])
                 {
                     var source = At((await sourceView.GetSyntaxRootAsync(ct))!, Declaration.SpanStart);
-                    if (source is null || !Branches(source).SequenceEqual(Branches(destination)))
+                    if (source is null && destination is null && sameProject is not null) continue;
+                    if (source is null || destination is null || !Branches(source).SequenceEqual(Branches(destination)))
                         return "preprocessor directives would change the active code in the destination file.";
                 }
             }
             return null;
 
-            static MethodDeclarationSyntax? At(SyntaxNode root, int start) =>
-                root.FindToken(start).Parent?.FirstAncestorOrSelf<MethodDeclarationSyntax>();
+            static MethodDeclarationSyntax? At(SyntaxNode root, int start)
+            {
+                var method = root.FindToken(start).Parent?.FirstAncestorOrSelf<MethodDeclarationSyntax>();
+                return method?.SpanStart == start ? method : null;
+            }
 
             static IEnumerable<(int Kind, bool Active, bool Taken)> Branches(MethodDeclarationSyntax method) =>
                 Directives(method).Select(d => (d.RawKind, d.IsActive, d is BranchingDirectiveTriviaSyntax { BranchTaken: true }));
+        }
+
+        private static (SyntaxTree Tree, int Start)? EnclosingBranch(SyntaxTree tree, int position)
+        {
+            var branches = new Stack<int>();
+            foreach (var trivia in tree.GetRoot().DescendantTrivia())
+            {
+                if (trivia.SpanStart >= position) break;
+                if (!trivia.IsDirective) continue;
+                if (trivia.IsKind(SyntaxKind.EndIfDirectiveTrivia))
+                    branches.TryPop(out _);
+                else if (trivia.GetStructure() is BranchingDirectiveTriviaSyntax)
+                {
+                    if (!trivia.IsKind(SyntaxKind.IfDirectiveTrivia)) branches.TryPop(out _);
+                    branches.Push(trivia.SpanStart);
+                }
+            }
+            return branches.TryPeek(out var start) ? (tree, start) : null;
         }
 
         private static IEnumerable<DirectiveTriviaSyntax> Directives(MethodDeclarationSyntax method) =>

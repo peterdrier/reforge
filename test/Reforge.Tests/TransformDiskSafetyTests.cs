@@ -163,9 +163,44 @@ public class TransformDiskSafetyTests
         Assert.Equal(before, box.ReadBytes("Good/Good.cs"));
     }
 
+    [Fact]
+    public async Task FilterWithExcludedCaller_WarnsOnPreviewAndRefusesWriteUntilAllProjectsAreLoaded()
+    {
+        using var box = new DiskSolution("Lib", "App") { SolutionFile = "filters/Core.slnf" };
+        box.Write("Lib/Lib.csproj", DiskSolution.Library);
+        box.Write("Lib/Api.cs", "public class Api { public int Get(int unused) => 1; }");
+        box.Write("App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>
+            </Project>
+            """);
+        box.Write("App/Caller.cs", "public class Caller { public int Run(Api api) => api.Get(5); }");
+        box.Write("Both.sln", """
+            Microsoft Visual Studio Solution File, Format Version 12.00
+            Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Lib", "Lib\Lib.csproj", "{11111111-1111-1111-1111-111111111111}"
+            EndProject
+            Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "App", "App\App.csproj", "{22222222-2222-2222-2222-222222222222}"
+            EndProject
+            """);
+        box.Write(box.SolutionFile, """{"solution":{"path":"../Both.sln","projects":["Lib/Lib.csproj"]}}""");
+        var original = box.ReadBytes("Lib/Api.cs");
+        var preview = await box.ReforgeAsync("remove-parameter", "Api.Get", "unused");
+        Assert.True(preview.ExitCode == 0, preview.Error + preview.Output);
+        using var json = JsonDocument.Parse(preview.Output);
+        Assert.Contains("Solution filter excludes 1", json.RootElement.GetProperty("warning").GetString());
+        await box.RefusesAsync("Solution filter excludes 1", "remove-parameter", "Api.Get", "unused");
+        Assert.Equal(original, box.ReadBytes("Lib/Api.cs"));
+
+        box.Write(box.SolutionFile, """{"solution":{"path":"../Both.sln","projects":["Lib/Lib.csproj","App/App.csproj"]}}""");
+        await box.AppliesAsync("remove-parameter", "Api.Get", "unused");
+        Assert.Contains("api.Get()", File.ReadAllText(box.PathOf("App/Caller.cs")));
+    }
+
     private sealed class DiskSolution : IDisposable
     {
         private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("reforge-transform-disk-");
+        public string SolutionFile { get; init; } = "Test.slnx";
 
         internal const string Library = """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -197,7 +232,7 @@ public class TransformDiskSafetyTests
         }
 
         public Task<(int ExitCode, string Output, string Error)> ReforgeAsync(params string[] args) =>
-            DotnetAsync([typeof(TransformRunner).Assembly.Location, .. args, "--solution", "Test.slnx", "--format", "json"]);
+            DotnetAsync([typeof(TransformRunner).Assembly.Location, .. args, "--solution", SolutionFile, "--format", "json"]);
 
         public async Task RefusesAsync(string reason, params string[] args)
         {

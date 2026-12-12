@@ -113,7 +113,7 @@ internal static class TransformRunner
         var incomplete = failures > 0 || loaded < total
             ? $"Incomplete solution load ({loaded}/{total} C# projects loaded, {failures} load failure(s))." +
                 (messages.Count > 0 ? $" {messages[0]}" : "")
-            : null;
+            : BuildInspector.FilteredWriteRisk(before);
         if (apply && incomplete is not null)
             return new TransformReport(false, [], [], $"{incomplete} Nothing written.");
         var warning = incomplete is null ? null : $"{incomplete} Preview covers the loaded projects only.";

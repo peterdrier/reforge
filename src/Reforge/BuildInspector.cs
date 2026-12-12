@@ -133,6 +133,31 @@ public static class BuildInspector
         return (failures.Count, failures, loaded, total);
     }
 
+    // A filter can be complete for queries and scoring while excluding callers of an edited API.
+    // Roslyn stores the parent manifest in Solution.FilePath, even for an open filter.
+    internal static string? FilteredWriteRisk(Solution solution)
+    {
+        var snapshot = WorkspaceHelper.SnapshotOf(solution);
+        if (snapshot is null || !snapshot.Identity.Path.EndsWith(".slnf", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        const string unknown = "Cannot verify the parent solution of this filter. Use the full solution to apply changes.";
+        if (solution.FilePath is not { } parent || parent.EndsWith(".slnf", StringComparison.OrdinalIgnoreCase))
+            return unknown;
+        try
+        {
+            if (ListedProjects(parent) is not { } listed) return unknown;
+            var loaded = solution.Projects.Select(p => p.FilePath).OfType<string>().Select(Path.GetFullPath);
+            int excluded = listed.Except(loaded, WorkspaceIdentity.PathComparer).Count();
+            return excluded == 0 ? null :
+                $"Solution filter excludes {excluded} C# project(s) that may contain callers. Use --solution \"{parent}\" to apply changes.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+        {
+            return unknown;
+        }
+    }
+
     /// <summary>
     /// Whether a failure-kind workspace diagnostic means a C# project did not load. MSBuildWorkspace
     /// reports every MSBuild log item at that kind, warnings included, so the message decides. Not a
