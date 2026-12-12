@@ -77,13 +77,14 @@ public sealed partial class SurfaceScoreEngine
                 if (compilation is null) continue;
                 var model = compilation.GetSemanticModel(tree);
                 var classNode = await declRef.GetSyntaxAsync(ct);
+                if (GeneratedCode.IsGenerated(c.Type, classNode)) continue;
 
                 foreach (var (fullDisplay, _) in injectedFulls)
                 {
                     var readSet = readMethodIndex[fullDisplay];
                     var (readCalls, fullOnlyCalls) = calls.GetValueOrDefault(fullDisplay);
 
-                    foreach (var invocation in classNode.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    foreach (var invocation in GeneratedCode.HandwrittenNodes(classNode, compilation).OfType<InvocationExpressionSyntax>())
                     {
                         if (invocation.Expression is not MemberAccessExpressionSyntax ma) continue;
 

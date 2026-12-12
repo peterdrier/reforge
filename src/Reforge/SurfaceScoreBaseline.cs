@@ -14,7 +14,8 @@ public sealed record ScopeDelta(
     int BaseSurface, int NowSurface, int SurfaceDelta,
     int BaseShape, int NowShape, int ShapeDelta,
     string Verdict,
-    bool Improvement);
+    bool Improvement,
+    string? TradeReason = null);
 
 public sealed class BaselineComparison
 {
@@ -107,52 +108,119 @@ public static class SurfaceScoreBaseline
     /// Written at the JSON root as <c>scoringVersion</c>. Raised when a rule changes what it
     /// measures, so totals from two versions do not compare. A baseline without the key is version 1.
     /// </summary>
-    public const int ScoringVersion = 6;
+    public const int ScoringVersion = 7;
 
     /// <summary>
     /// Why a baseline's totals cannot be compared with this run's, or null when they can: it was
     /// scored under another <see cref="ScoringVersion"/>.
     /// </summary>
-    public static string? VersionMismatch(string baselineJsonPath)
+    public static string? VersionMismatch(string baselineJsonPath) =>
+        CheckFile(baselineJsonPath, root => VersionMismatch(root, baselineJsonPath));
+
+    private static string? CheckFile(string path, Func<JsonElement, string?> check)
     {
-        int version = 1;
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
-            if (doc.RootElement.TryGetProperty("scoringVersion", out var v) && v.TryGetInt32(out var parsed)) version = parsed;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return check(doc.RootElement);
         }
-        catch (JsonException) { return null; }
+        catch (Exception ex) when (IsReadError(ex))
+        {
+            return $"Cannot read baseline '{path}': {ex.Message}";
+        }
+    }
+
+    private static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException;
+
+    private static string? VersionMismatch(JsonElement root, string path)
+    {
+        int version = root.TryGetProperty("scoringVersion", out var v) && v.TryGetInt32(out var parsed) ? parsed : 1;
         if (version == ScoringVersion) return null;
-        return $"--baseline '{baselineJsonPath}' was scored under scoringVersion {version} and this reforge scores under " +
+        return $"--baseline '{path}' was scored under scoringVersion {version} and this reforge scores under " +
                $"{ScoringVersion}, so its totals do not compare; rescore the baseline commit with this reforge version. No comparison made.";
     }
 
-    /// <summary>
-    /// Why a baseline's totals cannot be compared with this run's, or null when they can: one was
-    /// scored in library mode and the other was not, so <c>exportedUnusedExternally</c> is in one
-    /// total and missing from the other.
-    /// </summary>
-    public static string? ModeMismatch(string baselineJsonPath, bool libraryMode)
+    public static string? ModeMismatch(string baselineJsonPath, bool libraryMode) =>
+        CheckFile(baselineJsonPath, root => ModeMismatch(root, baselineJsonPath, libraryMode));
+
+    private static string? ModeMismatch(JsonElement root, string path, bool libraryMode)
     {
-        bool baselineLibrary;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
-            baselineLibrary = doc.RootElement.TryGetProperty("libraryMode", out var v) && v.ValueKind == JsonValueKind.True;
-        }
-        catch (JsonException) { return null; }
+        var baselineLibrary = root.TryGetProperty("libraryMode", out var v) && v.GetBoolean();
         if (baselineLibrary == libraryMode) return null;
         string Mode(bool library) => library ? "library" : "application";
-        return $"--baseline '{baselineJsonPath}' was scored in {Mode(baselineLibrary)} mode and this run is in {Mode(libraryMode)} mode, " +
+        return $"--baseline '{path}' was scored in {Mode(baselineLibrary)} mode and this run is in {Mode(libraryMode)} mode, " +
                "so its totals do not compare; rescore the baseline commit in the same mode. No comparison made.";
+    }
+
+    /// <summary>Validate and compare the same bytes. Incompatible reports never carry a verdict.</summary>
+    internal static BaselineComparison? CompareIfCompatible(ScoreReport now, string path)
+    {
+        BaselineComparison? Refuse(string code, string message)
+        {
+            now.Diagnostics.Add(new ScoreDiagnostic("warning", code, message));
+            Console.Error.WriteLine($"surface-score: {message}");
+            return null;
+        }
+
+        if (!File.Exists(path))
+            return Refuse("baseline-not-found", $"--baseline '{path}' does not exist. No comparison made.");
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
+            if (VersionMismatch(root, path) is { } version)
+                return Refuse("baseline-scoring-version", version);
+            if (ModeMismatch(root, path, now.LibraryMode) is { } mode)
+                return Refuse("baseline-library-mode", mode);
+            if (!root.TryGetProperty("scope", out var scope) || scope.GetString() != "solution")
+                return Refuse("baseline-scope", $"Rescore '{path}' without --group to capture the full solution. No comparison made.");
+            if (!root.TryGetProperty("configHash", out var hash) || now.ConfigHash is null || hash.GetString() != now.ConfigHash)
+                return Refuse("baseline-config", $"Rescore '{path}' with the same effective scoring settings. No comparison made.");
+            if (!HasCompleteTotals(root))
+                return Refuse("baseline-invalid", $"Incomplete score in '{path}'. No comparison made.");
+            return Compare(now, path, root);
+        }
+        catch (Exception ex) when (IsReadError(ex))
+        {
+            return Refuse("baseline-invalid", $"Cannot read baseline '{path}': {ex.Message}. No comparison made.");
+        }
+    }
+
+    // Even a report marked "solution" is unusable if some sections were dropped.
+    // Otherwise an omitted section would be compared against a fabricated zero.
+    private static bool HasCompleteTotals(JsonElement root)
+    {
+        static bool Complete(JsonElement scope) =>
+            scope.TryGetProperty("surfaceTotal", out var surface) && surface.TryGetInt32(out _)
+            && scope.TryGetProperty("implementationShapeTotal", out var shape) && shape.TryGetInt32(out _)
+            && scope.TryGetProperty("byRule", out var rules) && rules.ValueKind == JsonValueKind.Object
+            && rules.EnumerateObject().All(p => p.Value.TryGetInt32(out _));
+
+        if (!Complete(root) || !root.TryGetProperty("groups", out var groups) || groups.ValueKind != JsonValueKind.Array)
+            return false;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long surface = 0, shape = 0;
+        foreach (var group in groups.EnumerateArray())
+        {
+            if (!Complete(group) || !group.TryGetProperty("name", out var name)
+                || name.GetString() is not { Length: > 0 } key || !names.Add(key))
+                return false;
+            surface += group.GetProperty("surfaceTotal").GetInt32();
+            shape += group.GetProperty("implementationShapeTotal").GetInt32();
+        }
+        return surface == root.GetProperty("surfaceTotal").GetInt32()
+            && shape == root.GetProperty("implementationShapeTotal").GetInt32();
     }
 
     public static BaselineComparison Compare(ScoreReport now, string baselineJsonPath)
     {
-        var json = File.ReadAllText(baselineJsonPath);
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
+        using var doc = JsonDocument.Parse(File.ReadAllText(baselineJsonPath));
+        return Compare(now, baselineJsonPath, doc.RootElement);
+    }
 
+    private static BaselineComparison Compare(ScoreReport now, string baselineJsonPath, JsonElement root)
+    {
         var baseSolution = ReadScope(root);
         var baseGroups = new Dictionary<string, BaselineScope>(StringComparer.OrdinalIgnoreCase);
         if (root.TryGetProperty("groups", out var groupsEl) && groupsEl.ValueKind == JsonValueKind.Array)
@@ -466,12 +534,19 @@ public static class SurfaceScoreBaseline
 
         string verdict;
         bool improvement;
+        string? tradeReason = null;
         if (!surfaceWorse && !shapeWorse && (surfaceBetter || shapeBetter))
         {
             verdict = "improved"; improvement = true;
         }
-        else if (IsCleanSplit(b, now, dSurface, dShape) || IsCouplingFix(b, now, dSurface, dShape))
+        else if (IsCleanSplit(b, now, dSurface, dShape))
         {
+            tradeReason = "cleanSplit";
+            verdict = "improved"; improvement = true;
+        }
+        else if (IsCouplingFix(b, now, dSurface, dShape))
+        {
+            tradeReason = "couplingFix";
             verdict = "improved"; improvement = true;
         }
         else if (surfaceBetter && shapeWorse)
@@ -542,7 +617,7 @@ public static class SurfaceScoreBaseline
                 dSurface, dShape, false));
         }
 
-        return new ScopeDelta(scope, b.Surface, now.Surface, dSurface, b.Shape, now.Shape, dShape, verdict, improvement);
+        return new ScopeDelta(scope, b.Surface, now.Surface, dSurface, b.Shape, now.Shape, dShape, verdict, improvement, tradeReason);
     }
 
     /// <summary>

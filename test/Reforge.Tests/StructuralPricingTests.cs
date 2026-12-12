@@ -10,7 +10,8 @@ public class StructuralPricingTests
 
     // ---------------- Flags ----------------
 
-    private static async Task<ScoreReport> Publisher(string members, string extraTypes = "") => await AdhocProjects.ScoreAsync(
+    private static Task<ScoreReport> Publisher(string members, string extraTypes = "", SurfaceScoreConfig? config = null) =>
+        AdhocProjects.ScoreAsync(config ?? Defaults,
         new AdhocProject("Fx.News", $$"""
             using System.Collections.Generic;
             namespace Fx.News
@@ -75,15 +76,51 @@ public class StructuralPricingTests
         Assert.Equal(0, report.Points("mutationModeParameter"));
     }
 
-    [Fact]
-    public async Task AThreeValueEnumAWriteBranchesOn_IsAModeWhateverItIsCalled_AndCostsWhatTheFlagDid()
+    [Theory]
+    [InlineData("bool notify", "notify", "booleanParameter", "")]
+    [InlineData("Notice notify", "notify == Notice.Send", "mutationModeParameter", "public enum Notice { Skip, Send, Unset }")]
+    [InlineData("Extras extras", "extras.HasFlag(Extras.Notify)", "flagsControlFlow",
+        "[System.Flags] public enum Extras { None = 0, Notify = 1, Pin = 2 }")]
+    public async Task DataReturningSelectors_ChargeTheSameForWrites_AndExemptReads(string parameter, string test,
+        string rule, string extraTypes)
     {
         var report = await Publisher(
-            "public void Publish(int id, Notice notify) { _published.Add(id); if (notify == Notice.Send) _notified++; }",
-            "public enum Notice { Skip, Send, Unset }");
+            $"public int Publish({parameter}) {{ if ({test}) _notified++; return _notified; }}"
+            + $"public int Count({parameter}) => {test} ? _notified : _published.Count;",
+            extraTypes);
 
-        Assert.Equal(0, FlagPoints(report));
-        Assert.Equal(Defaults.BooleanParameterWritePoints, report.Points("mutationModeParameter"));
+        Assert.Equal("Publish", Assert.Single(report.Entries("exportedWriteMethod")).Symbol);
+        Assert.Equal("Count", Assert.Single(report.Entries("exportedReadMethod")).Symbol);
+        var charges = report.Entries(rule).ToList();
+        Assert.Equal(Defaults.BooleanParameterWritePoints, Assert.Single(charges, e => e.Symbol == "Publish").Points);
+        if (rule == "booleanParameter")
+            Assert.Equal(Defaults.Weight(rule), Assert.Single(charges, e => e.Symbol == "Count").Points);
+        else
+            Assert.DoesNotContain(charges, e => e.Symbol == "Count");
+    }
+
+    [Theory]
+    [InlineData("bool notify", "notify", "booleanParameter", "")]
+    [InlineData("Notice notify", "notify == Notice.Send", "mutationModeParameter", "public enum Notice { Skip, Send, Unset }")]
+    [InlineData("Extras extras", "extras.HasFlag(Extras.Notify)", "flagsControlFlow",
+        "[System.Flags] public enum Extras { None = 0, Notify = 1, Pin = 2 }")]
+    public async Task ExplicitImplementation_SuppliesWriteEvidenceToThePublishedSelector(string parameter, string test,
+        string rule, string extraTypes)
+    {
+        var report = await AdhocProjects.ScoreAsync(new AdhocProject("Fx.News", $$"""
+            {{extraTypes}}
+            public interface IPublisher<T> { T Publish({{parameter}}); }
+            internal sealed class Publisher : IPublisher<int>
+            {
+                private int _notified;
+                int IPublisher<int>.Publish({{parameter}}) { if ({{test}}) _notified++; return _notified; }
+            }
+            """, []));
+
+        Assert.Equal("Publish", Assert.Single(report.Entries("exportedWriteMethod")).Symbol);
+        var selector = Assert.Single(report.Entries(rule));
+        Assert.Equal("Publish", selector.Symbol);
+        Assert.Equal(Defaults.BooleanParameterWritePoints, selector.Points);
     }
 
     [Fact]
@@ -94,6 +131,17 @@ public class StructuralPricingTests
             "public enum Notice { Skip, Send, Unset }");
 
         Assert.Equal(0, report.Points("mutationModeParameter"));
+    }
+
+    [Fact]
+    public async Task EnumMode_UsesTheConfiguredWriteSelectorPrice()
+    {
+        var config = SurfaceScoreConfig.Default();
+        config.BooleanParameterWritePoints = 31;
+        var report = await Publisher("public int Publish(Notice notify) { if (notify == Notice.Send) _notified++; return _notified; }",
+            "public enum Notice { Skip, Send, Unset }", config);
+
+        Assert.Equal(config.BooleanParameterWritePoints, report.Points("mutationModeParameter"));
     }
 
     [Fact]

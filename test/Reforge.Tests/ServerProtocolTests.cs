@@ -57,7 +57,7 @@ public class ServerProtocolTests
     [Fact]
     public void Response_OutputContainingTheHeaderText_DoesNotForgeABoundary()
     {
-        const string hostile = "__reforge_res_v2__ 0 0\nnot really a header";
+        const string hostile = "__reforge_res_v3__ 0 0\nnot really a header";
         var parsed = ServerClient.ParseResponse(ServerClient.FormatResponse(7, "", hostile));
 
         Assert.NotNull(parsed);
@@ -95,10 +95,10 @@ public class ServerProtocolTests
     }
 
     [Theory]
-    [InlineData("__reforge_res_v2__ 0")]                 // missing the stderr length
-    [InlineData("__reforge_res_v2__ notanumber 0\nx")]   // unparseable exit code
-    [InlineData("__reforge_res_v2__ 0 -1\nx")]           // negative length
-    [InlineData("__reforge_res_v2__ 0 99\nshort")]       // length runs past the body
+    [InlineData("__reforge_res_v3__ 0")]                 // missing the stderr length
+    [InlineData("__reforge_res_v3__ notanumber 0\nx")]   // unparseable exit code
+    [InlineData("__reforge_res_v3__ 0 -1\nx")]           // negative length
+    [InlineData("__reforge_res_v3__ 0 99\nshort")]       // length runs past the body
     public void Response_Malformed_IsRejected(string response)
     {
         Assert.Null(ServerClient.ParseResponse(response));
@@ -114,12 +114,14 @@ public class ServerProtocolTests
     [Fact]
     public void Request_CarriesTheClientWorkingDirectoryAndArguments()
     {
+        var identity = new WorkspaceIdentity("/home/pete/projects/My App/app.slnf", "Release");
         var parsed = ServerClient.ParseRequest(
-            ServerClient.FormatRequest("/home/pete/projects/humans", ["snapshot", "--append", "out.csv"]));
+            ServerClient.FormatRequest("/home/pete/projects/humans", ["snapshot", "--append", "out.csv"], identity));
 
         Assert.NotNull(parsed);
         Assert.Equal("/home/pete/projects/humans", parsed!.Value.WorkingDirectory);
         Assert.Equal(new[] { "snapshot", "--append", "out.csv" }, parsed.Value.Args);
+        Assert.Equal(identity, parsed.Value.Workspace);
     }
 
     /// <summary>
@@ -180,12 +182,13 @@ public class ServerProtocolTests
     [Theory]
     [InlineData("references Foo")]                          // an older client's bare command line
     [InlineData("__reforge_req_v1__\n/tmp\nreferences Foo")] // the previous protocol's framing
-    [InlineData("__reforge_req_v2__ 4 1 3\n/tmp")]           // body shorter than the lengths claim
-    [InlineData("__reforge_req_v2__ 4 1 3\n/tmpfoobar")]     // body longer than the lengths claim
-    [InlineData("__reforge_req_v2__ 4 2 3\n/tmpfoo")]        // header lists fewer lengths than argCount
-    [InlineData("__reforge_req_v2__ 4 1 -1\n/tmpx")]         // negative length
-    [InlineData("__reforge_req_v2__ x 1 3\n/tmpfoo")]        // unparseable working-directory length
-    [InlineData("__reforge_req_v2__ 4 1 3")]                 // no newline at all
+    [InlineData("__reforge_req_v2__ 4 1 3\n/tmpfoo")]       // the previous protocol's framing
+    [InlineData("__reforge_req_v3__ 4 0 0 1 3\n/tmp")]     // body shorter than the lengths claim
+    [InlineData("__reforge_req_v3__ 4 0 0 1 3\n/tmpfoobar")]
+    [InlineData("__reforge_req_v3__ 4 0 0 2 3\n/tmpfoo")]  // header lists fewer lengths than argCount
+    [InlineData("__reforge_req_v3__ 4 0 0 1 -1\n/tmpx")]   // negative length
+    [InlineData("__reforge_req_v3__ x 0 0 1 3\n/tmpfoo")]  // unparseable working-directory length
+    [InlineData("__reforge_req_v3__ 4 0 0 1 3")]           // no newline at all
     public void Request_Malformed_IsRejected(string request)
     {
         Assert.Null(ServerClient.ParseRequest(request));
@@ -198,7 +201,7 @@ public class ServerProtocolTests
     [Fact]
     public void Request_ImplausibleArgumentCount_IsRejectedWithoutAllocating()
     {
-        Assert.Null(ServerClient.ParseRequest($"__reforge_req_v2__ 0 {int.MaxValue}\n"));
+        Assert.Null(ServerClient.ParseRequest($"__reforge_req_v3__ 0 0 0 {int.MaxValue}\n"));
     }
 
     // ---------------- Port file: the out-of-band version handshake ----------------
@@ -206,12 +209,14 @@ public class ServerProtocolTests
     [Fact]
     public void PortFile_RoundTripsPortProtocolAndBuild()
     {
-        var endpoint = ServerClient.ParsePortFile(ServerClient.FormatPortFile(54321));
+        var identity = new WorkspaceIdentity(@"C:\Fake Directory\app.slnf", "Release");
+        var endpoint = ServerClient.ParsePortFile(ServerClient.FormatPortFile(54321, identity));
 
         Assert.NotNull(endpoint);
         Assert.Equal(54321, endpoint!.Port);
         Assert.Equal(ServerClient.ProtocolVersion, endpoint.Protocol);
         Assert.Equal(ServerClient.BuildIdentity, endpoint.Build);
+        Assert.Equal(identity, endpoint.Workspace);
     }
 
     /// <summary>

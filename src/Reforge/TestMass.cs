@@ -1,5 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace Reforge;
 
@@ -129,8 +130,8 @@ public static class TestMassAnalyzer
             if (!SolutionClassifier.IsTestProject(project)) continue;
             if (await AttributeAsync(group, solution, sectionByAssembly, ct) is not { } section) continue;
             if (!result.TryGetValue(section, out var files)) result[section] = files = new List<(string, string)>();
-            foreach (var document in await HandwrittenDocumentsAsync(group, ct))
-                files.Add((document.FilePath!, (await document.GetTextAsync(ct)).ToString()));
+            foreach (var (_, root, compilation) in await HandwrittenDocumentsAsync(group, ct))
+                files.Add((root.SyntaxTree.FilePath, GeneratedCode.HandwrittenText(root.SyntaxTree, compilation, root.FullSpan, ct)));
         }
         return result;
     }
@@ -150,15 +151,15 @@ public static class TestMassAnalyzer
     private static async Task<(int Loc, int Files, int Methods)> MeasureAsync(IReadOnlyList<Project> copies, CancellationToken ct)
     {
         int loc = 0, files = 0, methods = 0;
-        foreach (var document in await HandwrittenDocumentsAsync(copies, ct))
+        foreach (var (document, root, compilation) in await HandwrittenDocumentsAsync(copies, ct))
         {
             if (ct.IsCancellationRequested) break;
-            var text = await document.GetTextAsync(ct);
+            var text = SourceText.From(GeneratedCode.HandwrittenText(root.SyntaxTree, compilation, root.FullSpan, ct));
             files++;
             foreach (var line in text.Lines)
                 if (!string.IsNullOrWhiteSpace(line.ToString())) loc++;
-            if (await document.GetSyntaxRootAsync(ct) is not { } root) continue;
-            var attributed = root.DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => m.AttributeLists.Count > 0).ToList();
+            var nodes = compilation is null ? root.DescendantNodes() : GeneratedCode.HandwrittenNodes(root, compilation);
+            var attributed = nodes.OfType<MethodDeclarationSyntax>().Where(m => m.AttributeLists.Count > 0).ToList();
             if (attributed.Count == 0) continue;
             var model = await document.GetSemanticModelAsync(ct);
             methods += attributed.Count(m => IsTestMethod(m, model));
@@ -166,14 +167,21 @@ public static class TestMassAnalyzer
         return (loc, files, methods);
     }
 
-    private static async Task<List<Document>> HandwrittenDocumentsAsync(IReadOnlyList<Project> copies, CancellationToken ct)
+    private static async Task<List<(Document Document, SyntaxNode Root, Compilation? Compilation)>> HandwrittenDocumentsAsync(
+        IReadOnlyList<Project> copies, CancellationToken ct)
     {
         var seen = new HashSet<string>(SolutionWalker.PathComparer);
-        var documents = new List<Document>();
+        var documents = new List<(Document, SyntaxNode, Compilation?)>();
         foreach (var project in copies)
-            foreach (var document in await HandwrittenDocumentsAsync(project, ct))
-                if (seen.Add(Path.GetFullPath(document.FilePath!)))
-                    documents.Add(document);
+        {
+            var compilation = await project.GetCompilationAsync(ct);
+            foreach (var document in project.Documents)
+                if (document.FilePath is { } path && !IsBuildIntermediate(path)
+                    && await document.GetSyntaxRootAsync(ct) is { } root
+                    && GeneratedCode.IsHandwrittenDocument(root, compilation)
+                    && seen.Add(Path.GetFullPath(path)))
+                    documents.Add((document, root, compilation));
+        }
         return documents;
     }
 
@@ -232,19 +240,6 @@ public static class TestMassAnalyzer
     private static string StripSuffix(string name) =>
         name.EndsWith("Attribute", StringComparison.Ordinal) ? name[..^"Attribute".Length] : name;
 
-    private static async Task<List<Document>> HandwrittenDocumentsAsync(Project project, CancellationToken ct)
-    {
-        // Build intermediates too. This walks a project's documents rather than its symbols, so it
-        // sees what the SDK adds under obj/ (AssemblyInfo, InternalsVisibleTo shims), which is not
-        // test code anyone wrote and would otherwise be counted per project.
-        var documents = new List<Document>();
-        foreach (var d in project.Documents)
-            if (d.FilePath is not null && !IsBuildIntermediate(d.FilePath)
-                && await d.GetSyntaxTreeAsync(ct) is { } tree && !GeneratedCode.IsGenerated(tree))
-                documents.Add(d);
-        return documents;
-    }
-
     private static bool IsBuildIntermediate(string path)
     {
         var p = path.Replace('\\', '/');
@@ -295,11 +290,10 @@ public static class TestMassAnalyzer
         Dictionary<string, string> sectionByAssembly, CancellationToken ct)
     {
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var document in await HandwrittenDocumentsAsync(copies, ct))
+        foreach (var (document, root, _) in await HandwrittenDocumentsAsync(copies, ct))
         {
-            if (await document.GetSyntaxRootAsync(ct) is not { } root
-                || await document.GetSemanticModelAsync(ct) is not { } model) continue;
-            foreach (var name in root.DescendantNodes().OfType<SimpleNameSyntax>())
+            if (await document.GetSemanticModelAsync(ct) is not { } model) continue;
+            foreach (var name in GeneratedCode.HandwrittenNodes(root, model.Compilation).OfType<SimpleNameSyntax>())
             {
                 if (name is IdentifierNameSyntax { IsVar: true }) continue;
                 var symbol = model.GetSymbolInfo(name, ct).Symbol;

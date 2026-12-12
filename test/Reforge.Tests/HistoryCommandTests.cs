@@ -265,6 +265,56 @@ public class HistoryCommandTests
     private static CommitScore S(int surface, int implementation, params (string Rule, int Points)[] rules) =>
         new(surface + implementation, surface, implementation, rules.ToDictionary(r => r.Rule, r => r.Points));
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void FewerThanTwoScores_ReportsInconclusiveWithoutDeltas(int count)
+    {
+        var chain = new[] { C("a000000", "2026-01-01"), C("b000000", "2026-01-02") };
+        var report = BlameAttribution.Attribute(chain, chain.Take(count).ToDictionary(c => c.Sha, _ => S(10, 0)), "linear", []);
+        Assert.Equal(2, report.ExitCode);
+        Assert.Equal("inconclusive", report.Status);
+        Assert.Null(report.TotalDelta);
+        var compact = HistoryCommand.BlameCompact(report, null);
+        Assert.Contains("inconclusive", compact);
+        Assert.DoesNotContain("no commit raised", compact);
+        Assert.Contains("\"totalDelta\": null", HistoryCommand.BlameJson(report, null));
+    }
+
+    [Fact]
+    public void MissingEndpoint_NamesTheComparedCommits()
+    {
+        var chain = new[] { C("a000000", "2026-01-01"), C("b000000", "2026-01-02"), C("c000000", "2026-01-03") };
+        var report = BlameAttribution.Attribute(chain, chain.Skip(1).ToDictionary(c => c.Sha, _ => S(10, 0)), "linear",
+            [new BlameSkip(chain[0].Sha, "2026-01-01", "build", "failed")]);
+        Assert.Equal("partial", report.Status);
+        Assert.Equal(0, report.TotalDelta);
+        Assert.Contains("compared b000000..c000000", HistoryCommand.BlameCompact(report, null));
+        Assert.Contains("\"comparedBase\": \"b000000\"", HistoryCommand.BlameJson(report, null));
+    }
+
+    [Fact]
+    public void PolicyChange_DoesNotBlameCodeOrJoinTrendLines()
+    {
+        var chain = new[] { C("a000000", "2026-01-01"), C("b000000", "2026-01-02") };
+        var scores = new Dictionary<string, CommitScore>
+        {
+            ["a000000"] = S(1, 3) with { ConfigHash = "old" },
+            ["b000000"] = S(1, 100) with { ConfigHash = "new" }
+        };
+        var report = BlameAttribution.Attribute(chain, scores, "linear", []);
+        Assert.Equal("policyChanged", report.Status);
+        Assert.Empty(report.Culprits);
+        Assert.Null(report.TotalDelta);
+        Assert.Single(report.PolicyChanges);
+        var rows = chain.SelectMany(c => new[] { "(solution)", "Core" }.Select(section =>
+            Row(HistoryRunner.Day(c.Day), c.Sha, section, scores[c.Sha].Total) with { Policy = scores[c.Sha].ConfigHash! })).ToArray();
+        var html = HistoryReportHtml.Render(rows, [], "mixed.csv");
+        Assert.Contains("Scoring policy changed", html);
+        Assert.DoesNotContain("<polyline", html);
+        Assert.DoesNotContain("since first sample", html);
+    }
+
     [Fact]
     public void Attribute_NamesEachCommitThatRaisedTheScore_LargestFirst_WithTopRules()
     {
@@ -509,6 +559,28 @@ public sealed class HistoryEndToEndTests : IDisposable
 
         // Every temporary worktree is gone.
         Assert.Single(Git("worktree", "list", "--porcelain").Split('\n'), l => l.StartsWith("worktree ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Blame_PolicyOnlyCommitAndUnscorableRange_DoNotAttributeSourceChanges()
+    {
+        Write("reforge.surface-score.json", """{"weights":{"methodCount":100}}""");
+        Commit("2026-01-26", "Adjust method pricing");
+        var options = new HistoryOptions { Repo = Repo, Solution = "App.slnx", Jobs = 1 };
+        var progress = new StringWriter();
+        var changed = await HistoryRunner.BlameAsync(options, _commits[^2], _commits[^1], false, progress, default);
+        Assert.True(changed.Scored == 2, progress.ToString());
+        Assert.Equal("policyChanged", changed.Status);
+        Assert.Equal(_commits[^1], Assert.Single(changed.PolicyChanges).Commit);
+        Assert.Null(changed.TotalDelta);
+        Assert.Empty(changed.Culprits);
+
+        var skipped = await HistoryRunner.BlameAsync(options with { Solution = "Missing.slnx" },
+            _commits[^2], _commits[^1], false, progress, default);
+        Assert.Equal(2, skipped.Skipped.Count);
+        Assert.Equal("inconclusive", skipped.Status);
+        Assert.Equal(2, skipped.ExitCode);
+        Assert.Null(skipped.TotalDelta);
     }
 
     [Fact]

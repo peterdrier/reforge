@@ -30,9 +30,10 @@ corpus: loc=18328 files=83 classes=147 interfaces=1 methods=598 cognitive avg=7.
 vs baseline (base.json): verdict=regressed improvement=False surface 1282->1283 (+1) implementationShape 11846->11875 (+29)
 ```
 
-- Lower is better. The two axes are compared one at a time. A gain on one never cancels a loss on the other.
-- The verdict is one of `improved`, `neutral`, `regressed` or `traded`. `traded` means surface went down but implementation shape went up. It is listed under "Suspicious improvements" and does not count as progress.
-- Score both trees with the same Reforge build. That way the change in score comes from the code, not from a rule change. A baseline written under another `scoringVersion` is not compared.
+- Lower is better. A change usually counts as `improved` when one axis falls and neither rises. The verdict also allows two bounded trades, identified by `tradeReason`.
+- A `cleanSplit` can add boundary declarations costing at most a quarter of the shape removed. A `couplingFix` can add method count and complexity costing at most a quarter of the dependency points removed. Section or class growth cannot qualify as the added code in a coupling fix.
+- Other surface reductions that increase implementation shape are `traded` and appear under "Suspicious improvements". Equal scores are `neutral`. Other increases are `regressed`.
+- Score both trees with the same build and effective settings. Use a full solution JSON baseline, without `--group`. An incompatible scoring version, configuration fingerprint, library mode or scope yields a diagnostic, no comparison and exit 1. The current score is still available. Rescore older baselines for scoring version 7.
 - After the totals, the report lists each section's points by rule, then its worst offenders with file and line (`--top <n>`, `--all`).
 - `--format markdown` prints the report as Markdown. `--format json` is what `--baseline` and other tools read.
 
@@ -79,7 +80,7 @@ reforge history --solution MyApp.slnx --output history.csv --jobs 4 --html trend
 
 - `--jobs <n>` builds several commits at once, each in its own worktree.
 - `--html <file>` writes a self-contained trend report.
-- `--blame <base>..<head>` lists the commits that raised the score, and writes no CSV.
+- `--blame <base>..<head>` lists the commits that raised the score and writes no CSV. If commits are skipped, check `status`, `comparedBase` and `comparedHead` in JSON. Fewer than two scores (`inconclusive`) or a change of scoring settings (`policyChanged`) yields no overall delta and exit 2. Policy changes are listed separately. HTML score charts start at the latest uninterrupted run with the same version and configuration.
 
 ## What the score measures
 
@@ -111,6 +112,12 @@ Handy `surface-score` options:
 ### Semantic queries
 
 These lookups use Roslyn, so they find what grep misses (interface dispatch, `nameof()`, attribute arguments). A symbol can be a simple name, a qualified name, or `Type.Member`. If a name matches more than one symbol, Reforge lists the candidates.
+
+When two projects declare the same fully qualified name, use a project path relative to the solution, e.g. `reforge members src/Beta/Beta.csproj::Common.Page`. A unique project stem such as `Beta::Common.Page` also works. This syntax works in transforms too.
+
+When two referenced libraries declare the same name, use the assembly qualifier shown in the candidate list. In a solution targeting multiple frameworks, `reforge implementations System.IDisposable` searches across core libraries. Use `System.Runtime::System.IDisposable` to select that assembly.
+
+Symbol resolution failures exit 1 and set MCP `isError`. JSON includes `status` of `notFound` with suggestions or `ambiguous` with source candidates. A resolved symbol with no results exits 0.
 
 | Command | What it finds |
 |---------|---------|
@@ -160,6 +167,8 @@ These lookups use Roslyn, so they find what grep misses (interface dispatch, `na
 
 Each transform prints a diff and writes nothing. With `--apply` it writes the files, but only if the edited solution compiles with no error the original lacked. A write that fails part-way is rolled back.
 
+An incomplete project load allows a preview with a warning and blocks writes. This also applies when a solution filter excludes C# projects that could contain callers. Use the full solution for those edits. Project pruning skips conditional references it cannot verify. Review the diff and run the relevant builds and tests after applying edits, including other shipping configurations.
+
 | Command | What it changes |
 |---------|---------|
 | `rename <symbol> <new-name>` | Renames a symbol and every reference to it |
@@ -185,6 +194,10 @@ Each transform prints a diff and writes nothing. With `--apply` it writes the fi
 ```bash
 claude mcp add reforge -- reforge mcp --solution /abs/path/Solution.slnx
 ```
+
+The CLI reuses a server only for the same solution or filter and build configuration. Restart older servers after upgrading to protocol 3. TCP and MCP refresh pending file changes before running a query and report failed reloads. After repairing a failed reload, save the corrected file and retry.
+
+Servers in the same directory keep separate endpoints under `.reforge-ports/`. Use the same `--solution` and `REFORGE_CONFIGURATION` when stopping a server. Add `.reforge-ports/` to your project's ignore file.
 
 ### Options
 

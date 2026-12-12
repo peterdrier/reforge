@@ -155,6 +155,9 @@ public static class SolutionClassifier
                 // map entirely.
                 if (!seenByDisplay.Add($"{assembly}|{type.ToDisplayString()}")) continue;
 
+                var primaryLocation = GeneratedCode.HandwrittenLocation(type);
+                if (primaryLocation is null) continue;
+
                 // Private types are not corpus, but they ARE implementation evidence. An interface
                 // whose only implementer is a private nested class behind a public factory is
                 // implemented in this solution, and Pass 1.5 has to be able to read those bodies —
@@ -172,7 +175,6 @@ public static class SolutionClassifier
                 // admitted a class of types the corpus never contained, and charged sections for them.
                 if (IsEffectivelyPrivate(type)) continue;
 
-                var primaryLocation = type.Locations.First(l => l.IsInSource);
                 var filePath = primaryLocation.SourceTree?.FilePath ?? "";
                 var relPath = LocationHelper.NormalizePath(filePath, solutionDirectory);
                 var nsName = type.ContainingNamespace?.ToDisplayString() ?? "";
@@ -636,6 +638,7 @@ public static class SolutionClassifier
             if (candidate is null) continue;
             foreach (var reference in candidate.DeclaringSyntaxReferences)
                 if (reference.GetSyntax(ct) is BaseMethodDeclarationSyntax syntax
+                    && !GeneratedCode.IsGenerated(candidate, syntax)
                     && (syntax.Body is not null || syntax.ExpressionBody is not null))
                     return syntax;
         }
@@ -740,10 +743,11 @@ public static class SolutionClassifier
     /// </remarks>
     private static IEnumerable<ISymbol> PublishedMembers(INamedTypeSymbol iface)
     {
-        foreach (var member in iface.GetMembers()) yield return member;
+        foreach (var member in iface.GetMembers())
+            if (!GeneratedCode.IsGenerated(member)) yield return member;
         foreach (var baseInterface in iface.AllInterfaces)
             foreach (var member in baseInterface.GetMembers())
-                yield return member;
+                if (!GeneratedCode.IsGenerated(member)) yield return member;
     }
 
     /// <summary>

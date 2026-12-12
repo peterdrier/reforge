@@ -28,7 +28,7 @@ public static class UsagesCommand
             var namespaceFilter = parseResult.GetValue(inOption);
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("usages", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("usages", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol)

@@ -2,6 +2,12 @@
 
 What changed and why. Newest first.
 
+## Unreleased
+
+- Transforms refuse incomplete loads and unsafe edits, preserve unrelated temporary files and conditional project references, and check for silent binding changes. New disk tests run the edited program in Debug and Release.
+- TCP protocol 3 and MCP share workspace loading and refresh. Symbol queries reuse a snapshot inventory, accept project-qualified names and exit 1 on missing or ambiguous symbols. Filtering health preserves whole-solution coupling.
+- Scoring version 7 aligns write selector costs and preserves handwritten code beside generated types. Rescore full baselines with matching settings. Comparisons explain accepted trades. History distinguishes policy changes and incomplete ranges from code changes.
+
 ## v0.37.0 - Transforms, MCP, and scoringVersion 6
 
 - **New commands.** `reforge mcp` serves queries and scoring over MCP from a hot workspace. `reforge history` builds a score history on any platform (`--jobs`, `--html`, `--blame`). Eight transforms (`rename`, `narrow-visibility`, `prune-project-ref`, `remove-parameter`, `narrow-interface`, `extract-interface`, `inject`, `move-method`) print a diff and write only with `--apply`, once the result compiles. `surface-score --library` (or `"libraryMode": true`) scores a package: `exportedUnusedExternally` is not charged, since its consumers are outside the solution.

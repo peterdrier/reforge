@@ -17,7 +17,7 @@ public static class ImplementationsCommand
             var symbolQuery = parseResult.GetValue(interfaceArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("implementations", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("implementations", parseResult.GetValue(solutionOption), symbolQuery, format,
                 async (solution, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol)
@@ -27,8 +27,8 @@ public static class ImplementationsCommand
                         return 0;
                     }
 
-                    var implementations = await SymbolFinder.FindImplementationsAsync(
-                        typeSymbol, solution, cancellationToken: cancellationToken);
+                    var implementations = await SymbolResolver.FindRelatedTypesAsync(solution, typeSymbol, symbolQuery,
+                        view => SymbolFinder.FindImplementationsAsync(view, solution, cancellationToken: cancellationToken));
 
                     // Each implementation is an ISymbol — get its primary declaration location
                     var implList = implementations

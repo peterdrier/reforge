@@ -211,6 +211,7 @@ public class TransformWave2Tests
 
         var report = await RunAsync(box, s => NarrowInterfaceCommand.PlanAsync(s, "Viewer", "Core.IStore", "Contracts.IReader", Ct));
 
+        Assert.Null(report.Message);
         Assert.Empty(report.CompileErrors);
         var diff = Assert.Single(report.Edits).Diff;
         Assert.Contains("+public class Viewer(IReader store)", diff);
@@ -259,6 +260,66 @@ public class TransformWave2Tests
         Assert.Equal("CS1061", Assert.Single(report.CompileErrors).Id);
         Assert.Contains("+    private readonly IReader _store;", Assert.Single(report.Edits).Diff);
         Assert.Equal(before, box.Bytes("App", "Writer.cs"));
+    }
+
+    [Fact]
+    public async Task NarrowInterface_RefusesRedirectingAnExtensionCall()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Consumer.cs", """
+            namespace App;
+            public interface IRead { }
+            public interface IWide : IRead { }
+            public static class Extensions
+            {
+                public static int Pick(this IWide value) => 1;
+                public static int Pick(this IRead value) => 2;
+            }
+            public class Consumer
+            {
+                public Consumer(IWide value) { System.Console.WriteLine(value.Pick()); }
+            }
+            """)]));
+        var original = box.Bytes("App", "Consumer.cs");
+
+        var report = await RunAsync(box, s => NarrowInterfaceCommand.PlanAsync(s, "Consumer", "IWide", "IRead", Ct), apply: true);
+
+        Assert.False(report.Applied);
+        Assert.Contains("would bind to", report.Message);
+        Assert.Equal(original, box.Bytes("App", "Consumer.cs"));
+    }
+
+    [Fact]
+    public async Task NarrowInterface_PreservesInterfaceDispatchAndInferredTypeArguments()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Consumer.cs", """
+            namespace App;
+            public interface IRead { int Get(); }
+            public interface IWide { int Get(); void Put(); }
+            public interface IRepo : IRead { void Put(); }
+            public class Store : IWide, IRead
+            {
+                int IWide.Get() => 1;
+                int IRead.Get() => 2;
+                public void Put() {}
+            }
+            public class Consumer(IWide store)
+            {
+                public int Read() => store.Get();
+            }
+            public class GenericConsumer(IRepo repo)
+            {
+                private static string Identify<T>(T value) => typeof(T).Name;
+                public string Read() => Identify(repo);
+            }
+            """)]));
+        var original = box.Bytes("App", "Consumer.cs");
+        foreach (var (consumer, from) in new[] { ("Consumer", "IWide"), ("GenericConsumer", "IRepo") })
+        {
+            var report = await RunAsync(box, s => NarrowInterfaceCommand.PlanAsync(s, consumer, from, "IRead", Ct), apply: true);
+            Assert.False(report.Applied);
+            Assert.Contains("would bind to", report.Message);
+            Assert.Equal(original, box.Bytes("App", "Consumer.cs"));
+        }
     }
 
     [Fact]
@@ -511,8 +572,8 @@ public class TransformWave2Tests
 
                 public Svc(int seed, IOrderReadService orders)
                 {
-                    _seed = seed;
                     _orders = orders;
+                    _seed = seed;
                 }
 
                 public int Seed => _seed;
@@ -816,6 +877,58 @@ public class TransformWave2Tests
                 public static int Scale(int x) => x * global::App.Helpers.Rate;
             }
             """), box.Read("App", "Math.cs"));
+    }
+
+    [Fact]
+    public async Task MoveMethod_MovesConditionalBodyWhenTheDestinationSelectsTheSameBranch()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+        [
+            ("Source.cs", """
+                #define ENABLED
+                public static class Source
+                {
+                    public static int Pick()
+                    {
+                #if ENABLED
+                        return 1;
+                #else
+                        return 2;
+                #endif
+                    }
+                }
+                """),
+            ("Destination.cs", "#define ENABLED\npublic static class Destination { }\n"),
+            ("Caller.cs", "public class Caller { public int Get() => Source.Pick(); }\n")
+        ]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Pick", "Destination", Ct), apply: true);
+
+        Assert.True(report.Applied, report.Message);
+        Assert.Contains("#if ENABLED", box.Read("App", "Destination.cs"));
+        Assert.Contains("Destination.Pick()", box.Read("App", "Caller.cs"));
+        Assert.Empty(await box.ReloadErrorsAsync());
+    }
+
+    [Fact]
+    public async Task MoveMethod_CannotCrossAConditionalBoundaryEvenWithoutCallers()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Source.cs", """
+            #if !OTHER_BUILD
+            public static class Source { public static int Pick() => 5; }
+            public static class Within { }
+            #endif
+            public static class Outside { public static int Neighbor() => 9; }
+            """)]));
+        var original = box.Bytes("App", "Source.cs");
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Pick", "Outside", Ct), apply: true);
+        Assert.False(report.Applied);
+        Assert.Contains("conditional compilation boundary", report.Message);
+        Assert.Equal(original, box.Bytes("App", "Source.cs"));
+
+        var safe = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Pick", "Within", Ct), apply: true);
+        Assert.True(safe.Applied, safe.Message);
+        Assert.Empty(await box.ReloadErrorsAsync());
     }
 
     [Fact]

@@ -48,6 +48,89 @@ public class SurfaceScoreBaselineGateTests
 
     private static string Verdict(params (string Rule, int Delta)[] delta) => Compare(delta).Solution.Verdict;
 
+    [Fact]
+    public void AcceptedTrades_NameTheException()
+    {
+        Assert.Equal("cleanSplit", Compare(("sectionSize", -600), ("exportedReadMethod", 12)).Solution.TradeReason);
+        Assert.Equal("couplingFix", Compare(("crossSectionRepository", -75), ("methodCount", 3)).Solution.TradeReason);
+        Assert.Null(Compare(("methodCount", -3)).Solution.TradeReason);
+    }
+
+    [Fact]
+    public void ConfigStamp_IgnoresKeyOrderAndCasing_ButIncludesEffectiveValues()
+    {
+        var defaults = SurfaceScoreConfig.Default();
+        var current = SurfaceScoreConfig.Default();
+        current.Weights = current.Weights.Reverse().ToDictionary(p => p.Key.ToUpperInvariant(), p => p.Value, StringComparer.OrdinalIgnoreCase);
+        current.Classifications = current.Classifications.Reverse().ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
+        var stamp = SectionSnapshotAnalyzer.ConfigHash(defaults);
+        Assert.Equal(stamp, SectionSnapshotAnalyzer.ConfigHash(current));
+        current.Weights["methodCount"] = 0;
+        Assert.NotEqual(stamp, SectionSnapshotAnalyzer.ConfigHash(current));
+    }
+
+    [Theory]
+    [InlineData("solution", "abc", null)]
+    [InlineData("group:Gate", "abc", "baseline-scope")]
+    [InlineData("solution", "other", "baseline-config")]
+    [InlineData("solution", null, "baseline-config")]
+    public void IncompatibleBaseline_CannotProduceAVerdict(string scope, string? configHash, string? expected)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                scoringVersion = SurfaceScoreBaseline.ScoringVersion, scope, configHash,
+                groups = Array.Empty<object>(), surfaceTotal = 0, implementationShapeTotal = 0, byRule = new { }
+            }));
+            var report = new ScoreReport { ConfigHash = "abc" };
+            var comparison = SurfaceScoreBaseline.CompareIfCompatible(report, path);
+            if (expected is null) Assert.Equal("neutral", comparison!.Solution.Verdict);
+            else
+            {
+                Assert.Null(comparison);
+                Assert.Equal(expected, Assert.Single(report.Diagnostics).Code);
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void MalformedReport_ReturnsDiagnosticsFromBothPublicChecksAndTheCliGate()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, "{");
+            Assert.Contains("Cannot read baseline", SurfaceScoreBaseline.VersionMismatch(path));
+            Assert.Contains("Cannot read baseline", SurfaceScoreBaseline.ModeMismatch(path, false));
+            var report = new ScoreReport();
+            Assert.Null(SurfaceScoreBaseline.CompareIfCompatible(report, path));
+            Assert.Equal("baseline-invalid", Assert.Single(report.Diagnostics).Code);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void MissingGroupDespiteSolutionLabel_DoesNotProduceAVerdict()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                scoringVersion = SurfaceScoreBaseline.ScoringVersion, scope = "solution", configHash = "abc",
+                groups = Array.Empty<object>(), surfaceTotal = 12, implementationShapeTotal = 0,
+                byRule = new { exportedWriteMethod = 12 }
+            }));
+            var report = new ScoreReport { ConfigHash = "abc" };
+            Assert.Null(SurfaceScoreBaseline.CompareIfCompatible(report, path));
+            Assert.Equal("baseline-invalid", Assert.Single(report.Diagnostics).Code);
+        }
+        finally { File.Delete(path); }
+    }
+
     // ---------------- Neither axis worse ----------------
 
     [Fact]

@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Text;
 
 namespace Reforge.Commands;
@@ -380,10 +381,44 @@ public static class RemoveParameterCommand
             : null;
         var remove = BoundArguments(invocation.ArgumentList, called, parameter);
         if (remove.Count == 0) return;
-        sideEffects.AddRange(remove.Select(index => invocation.ArgumentList.Arguments[index].Expression)
-            .Where(expr => !IsSafeToDiscard(expr, model, ct))
-            .Select(expr => $"{where} ({expr})"));
+        sideEffects.AddRange(remove.Select(index => invocation.ArgumentList.Arguments[index])
+            .Where(argument => !IsSafeToDiscard(argument.Expression, model, ct) || HasUserDefinedConversion(argument, model, ct))
+            .Select(argument => $"{where} ({argument.Expression})"));
         calls.Add(new Call(reference.Document.Id, invocation.ArgumentList.Span, remove, TypeArgumentKeys(called)));
+    }
+
+    private static bool HasUserDefinedConversion(ArgumentSyntax argument, SemanticModel? model, CancellationToken ct)
+    {
+        if (model is null) return false;
+        var conversion = model.GetConversion(argument.Expression, ct);
+        if (conversion.IsUserDefined) return true;
+        if (conversion.IsTupleConversion || conversion.IsNullable)
+        {
+            var types = model.GetTypeInfo(argument.Expression, ct);
+            if (types.Type is { } source && types.ConvertedType is { } destination &&
+                HasTupleElementConversion(source, destination, (CSharpCompilation)model.Compilation))
+                return true;
+        }
+        if (model.GetOperation(argument, ct) is not IArgumentOperation bound) return false;
+        for (var value = bound.Value; value is IConversionOperation operation; value = operation.Operand)
+            if (operation.Conversion.IsUserDefined) return true;
+        return false;
+
+        static bool HasTupleElementConversion(ITypeSymbol from, ITypeSymbol to, CSharpCompilation compilation)
+        {
+            if (Underlying(from) is not INamedTypeSymbol { IsTupleType: true } before ||
+                Underlying(to) is not INamedTypeSymbol { IsTupleType: true } after)
+                return false;
+
+            return before.TupleElements.Zip(after.TupleElements).Any(element =>
+                compilation.ClassifyConversion(element.First.Type, element.Second.Type).IsUserDefined ||
+                HasTupleElementConversion(element.First.Type, element.Second.Type, compilation));
+        }
+
+        static ITypeSymbol Underlying(ITypeSymbol type) =>
+            type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable
+                ? nullable.TypeArguments[0]
+                : type;
     }
 
     /// <summary>

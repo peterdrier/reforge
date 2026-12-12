@@ -16,7 +16,7 @@ public static class MembersCommand
             var symbolQuery = parseResult.GetValue(typeArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("members", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("members", parseResult.GetValue(solutionOption), symbolQuery, format,
                 (_, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol)

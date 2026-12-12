@@ -63,21 +63,22 @@ public static class PruneProjectRefCommand
                     string.Join(", ", solution.Projects.Select(p => p.Name).Distinct().Order(StringComparer.Ordinal)) + ".");
         }
 
-        var pathOfAssembly = solution.Projects.Where(p => p.FilePath is not null)
-            .GroupBy(p => p.AssemblyName, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => Path.GetFullPath(g.First().FilePath!), StringComparer.Ordinal);
-        var solutionAssemblies = pathOfAssembly.Keys.ToHashSet(StringComparer.Ordinal);
-
-        // csproj -> referenced csproj, as declared, for the MSBuild flow below.
-        var declared = new Dictionary<string, HashSet<string>>(PathComparer);
-        foreach (var project in solution.Projects.Where(p => p.FilePath is not null))
+        var solutionAssemblies = solution.Projects.Select(p => p.AssemblyName).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var projects = solution.Projects.Where(p => p.FilePath is not null).ToArray();
+        var paths = projects.ToDictionary(p => p.Id, p => Path.GetFullPath(p.FilePath!));
+        var declarations = new Dictionary<string, List<ReferenceItem>>(PathComparer);
+        foreach (var path in paths.Values.Distinct(PathComparer))
         {
-            var path = Path.GetFullPath(project.FilePath!);
-            if (!declared.TryGetValue(path, out var targets))
-                declared[path] = targets = new HashSet<string>(PathComparer);
-            foreach (var reference in SurfaceScoreEngine.DeclaredProjectReferences(project, solution))
-                if (pathOfAssembly.TryGetValue(reference.Assembly, out var target)) targets.Add(target);
+            var (text, _) = TransformRunner.ReadText(path);
+            if (text is null) continue;
+            try { declarations[path] = ReferenceItems(XDocument.Parse(text), path).ToList(); }
+            catch (XmlException) { }
         }
+
+        // Keep graph nodes per evaluated target framework. A reference flowing in one target
+        // cannot establish an alternate route in a different target of the same csproj.
+        var graph = ReferenceGraph(onlyUnconditional: false);
+        var unconditional = ReferenceGraph(onlyUnconditional: true);
 
         var pruned = new List<(string From, string To)>();
         var fileEdits = new List<FileEdit>();
@@ -88,36 +89,45 @@ public static class PruneProjectRefCommand
                 && (SolutionClassifier.IsTestProject(first) || first.CompilationOptions?.OutputKind is not OutputKind.DynamicallyLinkedLibrary))
                 continue;
 
-            var unused = new HashSet<string>(StringComparer.Ordinal);
+            var unused = new HashSet<string>(PathComparer);
             var firstTarget = true;
             foreach (var project in group)
             {
-                if (await project.GetCompilationAsync(ct) is not { } compilation) continue;
+                if (await project.GetCompilationAsync(ct) is not { } compilation)
+                    return new TransformRefusal($"Cannot prune {first.Name}: '{project.Name}' has no compilation.");
                 var used = UsedAssemblies(project, compilation, solutionAssemblies, ct);
-                var notUsed = SurfaceScoreEngine.DeclaredProjectReferences(project, solution)
-                    .Select(d => d.Assembly).Where(a => !used.Contains(a));
+                var notUsed = unconditional[project.Id]
+                    .Where(id => solution.GetProject(id)!.AssemblyName is { } name && !used.Contains(name))
+                    .Select(id => paths[id]);
                 if (firstTarget) unused.UnionWith(notUsed);
                 else unused.IntersectWith(notUsed);
                 firstTarget = false;
             }
             if (unused.Count == 0) continue;
 
-            var targets = unused.Select(a => pathOfAssembly[a]).ToHashSet(PathComparer);
             var (text, readError) = TransformRunner.ReadText(group.Key);
             if (text is null)
                 return new TransformRefusal($"Cannot prune {first.Name}: {readError}.");
-            var (newText, editError) = WithoutReferences(text, group.Key, targets);
+            var (newText, removedTargets, editError) = WithoutReferences(text, group.Key, unused);
             if (editError is not null)
                 return new TransformRefusal($"Cannot prune {first.Name}: {editError}.");
 
             fileEdits.Add(new FileEdit(group.Key, text, newText));
-            pruned.AddRange(targets.Select(t => (group.Key, t)));
+            pruned.AddRange(removedTargets.Select(t => (group.Key, t)));
         }
 
-        var (verifiedSolution, downstreamViewBlocker) = await WithoutFlowedReferencesAsync(solution, declared, pruned, ct);
+        var (verifiedSolution, downstreamViewBlocker) = await WithoutFlowedReferencesAsync(solution, paths, graph, unconditional, pruned, ct);
         if (downstreamViewBlocker is not null)
             return new TransformRefusal(downstreamViewBlocker);
         return new TransformPlan(verifiedSolution, fileEdits);
+
+        Dictionary<ProjectId, HashSet<ProjectId>> ReferenceGraph(bool onlyUnconditional) => projects.ToDictionary(p => p.Id, p =>
+        {
+            var items = declarations.GetValueOrDefault(paths[p.Id]) ?? [];
+            var includes = items.Where(i => !onlyUnconditional || i.Unconditional).SelectMany(i => i.Paths).ToHashSet(PathComparer);
+            return p.ProjectReferences.Select(r => r.ProjectId)
+                .Where(id => paths.TryGetValue(id, out var path) && includes.Contains(path)).ToHashSet();
+        });
     }
 
     /// <summary>
@@ -162,37 +172,67 @@ public static class PruneProjectRefCommand
     /// prune and no longer does.
     /// </summary>
     private static async Task<(Solution Solution, string? DownstreamViewBlocker)> WithoutFlowedReferencesAsync(
-        Solution solution, Dictionary<string, HashSet<string>> declared,
+        Solution solution, Dictionary<ProjectId, string> paths,
+        Dictionary<ProjectId, HashSet<ProjectId>> before, Dictionary<ProjectId, HashSet<ProjectId>> unconditional,
         List<(string From, string To)> pruned, CancellationToken ct)
     {
         if (pruned.Count == 0) return (solution, null);
-        var after = declared.ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value, PathComparer), PathComparer);
-        foreach (var (from, to) in pruned) after[from].Remove(to);
+        var after = before.ToDictionary(kv => kv.Key, kv => new HashSet<ProjectId>(kv.Value));
+        var knownAfter = unconditional.ToDictionary(kv => kv.Key, kv => new HashSet<ProjectId>(kv.Value));
+        var changed = new HashSet<ProjectId>();
+        var possibleLoss = new HashSet<ProjectId>();
+        var evaluated = solution.GetProjectDependencyGraph();
+        foreach (var (from, to) in pruned)
+            foreach (var id in after.Keys.Where(id => PathComparer.Equals(paths[id], from)))
+            {
+                var matching = knownAfter[id].Where(target => PathComparer.Equals(paths[target], to)).ToArray();
+                if (matching.Length == 0)
+                    return (solution, $"Cannot prune '{to}': the edited item in '{from}' does not match an evaluated project reference.");
+                foreach (var target in matching)
+                {
+                    after[id].Remove(target);
+                    knownAfter[id].Remove(target);
+                    possibleLoss.Add(target);
+                    possibleLoss.UnionWith(evaluated.GetProjectsThatThisProjectTransitivelyDependsOn(target));
+                }
+                changed.Add(id);
+            }
+        var affected = changed.Concat(changed.SelectMany(id => evaluated.GetProjectsThatTransitivelyDependOnThisProject(id)))
+            .ToHashSet();
 
         // Parse transitive PackageReferences per csproj so we don't prune a project reference that
         // is a consumer's only path to a NuGet package (Roslyn keeps resolved MetadataReferences in
         // memory even after RemoveProjectReference, so the in-memory compile would falsely pass).
         var packagesByProject = new Dictionary<string, HashSet<string>>(PathComparer);
-        foreach (var path in declared.Keys)
+        foreach (var path in paths.Values.Distinct(PathComparer))
             packagesByProject[path] = TransitivePackageReferences(path);
 
         var result = solution;
-        foreach (var project in solution.Projects.Where(p => p.FilePath is not null))
+        foreach (var id in affected)
         {
-            var path = Path.GetFullPath(project.FilePath!);
-            var beforeReach = Reach(declared, path);
-            var afterReach = Reach(after, path);
-            var lost = new HashSet<string>(beforeReach, PathComparer);
+            var project = solution.GetProject(id)!;
+            if (!paths.TryGetValue(id, out var path)) continue;
+            var beforeReach = Reach(before, id);
+            var afterReach = Reach(after, id);
+            var lost = new HashSet<ProjectId>(beforeReach);
             lost.ExceptWith(afterReach);
+            var knownReach = Reach(knownAfter, id);
+            foreach (var reference in project.ProjectReferences)
+            {
+                var target = reference.ProjectId;
+                if (possibleLoss.Contains(target) && !knownReach.Contains(target) && !lost.Contains(target))
+                    return (solution, $"Cannot prune reference(s): the evaluated reference from {project.Name} to " +
+                        $"{solution.GetProject(target)?.Name} has a conditional or imported path that cannot be verified.");
+            }
             if (lost.Count == 0) continue;
 
             var remainingPackages = new HashSet<string>(packagesByProject.GetValueOrDefault(path) ?? [], StringComparer.OrdinalIgnoreCase);
-            foreach (var keptPath in afterReach)
+            foreach (var keptPath in afterReach.Select(id => paths[id]))
                 if (packagesByProject.TryGetValue(keptPath, out var keptPkgs))
                     remainingPackages.UnionWith(keptPkgs);
 
             var lostPackages = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var lostPath in lost)
+            foreach (var lostPath in lost.Select(id => paths[id]))
                 if (packagesByProject.TryGetValue(lostPath, out var pkgs))
                     foreach (var pkg in pkgs)
                         if (!remainingPackages.Contains(pkg))
@@ -206,8 +246,8 @@ public static class PruneProjectRefCommand
 
             foreach (var reference in project.ProjectReferences)
             {
-                if (solution.GetProject(reference.ProjectId) is not { FilePath: { } targetPath } targetProject) continue;
-                if (!lost.Contains(Path.GetFullPath(targetPath))) continue;
+                if (!lost.Contains(reference.ProjectId)) continue;
+                var targetProject = solution.GetProject(reference.ProjectId)!;
 
                 if (compilation is not null && razorNames.Count > 0)
                 {
@@ -253,10 +293,10 @@ public static class PruneProjectRefCommand
         return packages;
     }
 
-    private static HashSet<string> Reach(Dictionary<string, HashSet<string>> graph, string from)
+    private static HashSet<ProjectId> Reach(Dictionary<ProjectId, HashSet<ProjectId>> graph, ProjectId from)
     {
-        var seen = new HashSet<string>(PathComparer);
-        var pending = new Stack<string>([from]);
+        var seen = new HashSet<ProjectId>();
+        var pending = new Stack<ProjectId>([from]);
         while (pending.Count > 0)
             foreach (var next in graph.GetValueOrDefault(pending.Pop()) ?? [])
                 if (seen.Add(next)) pending.Push(next);
@@ -269,30 +309,30 @@ public static class PruneProjectRefCommand
     /// an <c>&lt;ItemGroup&gt;</c> left with nothing in it cut out whole. Everything else is kept
     /// byte for byte.
     /// </summary>
-    internal static (string Text, string? Error) WithoutReferences(string text, string csprojPath, IReadOnlySet<string> targets)
+    private static (string Text, HashSet<string> Removed, string? Error) WithoutReferences(string text, string csprojPath,
+        IReadOnlySet<string> targets)
     {
         XDocument doc;
         try { doc = XDocument.Parse(text, LoadOptions.SetLineInfo | LoadOptions.PreserveWhitespace); }
-        catch (XmlException e) { return (text, $"{csprojPath} is not well-formed XML: {e.Message}"); }
+        catch (XmlException e) { return (text, [], $"{csprojPath} is not well-formed XML: {e.Message}"); }
 
-        var dir = Path.GetDirectoryName(csprojPath)!;
+        var items = ReferenceItems(doc, csprojPath).ToArray();
+        var blocked = items.Where(i => !i.Unconditional).SelectMany(i => i.Paths).ToHashSet(PathComparer);
+        var removedTargets = new HashSet<string>(PathComparer);
         var removed = new List<XElement>();
-        foreach (var element in doc.Descendants().Where(e => e.Name.LocalName == "ProjectReference"))
+        foreach (var item in items)
         {
-            // Not an assembly reference, so never one DeclaredProjectReferences judged unused.
-            if (Setting(element, "ReferenceOutputAssembly") is { } roa && roa.Equals("false", StringComparison.OrdinalIgnoreCase)) continue;
-            if (Setting(element, "OutputItemType") is { } oit && oit.Contains("Analyzer", StringComparison.OrdinalIgnoreCase)) continue;
-            var includes = (element.Attribute("Include")?.Value ?? "")
-                .Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            var matching = includes.Count(i => !i.Contains("$(", StringComparison.Ordinal)
-                && targets.Contains(Path.GetFullPath(Path.Combine(dir, i.Replace('\\', Path.DirectorySeparatorChar)))));
+            var matching = item.Paths.Count(p => targets.Contains(p) && !blocked.Contains(p));
             if (matching == 0) continue;
-            if (matching < includes.Length)
-                return (text, $"the ProjectReference on line {((IXmlLineInfo)element).LineNumber} also lists other projects; split it first");
-            removed.Add(element);
+            if (matching < item.IncludeCount)
+                return (text, [], $"the ProjectReference on line {((IXmlLineInfo)item.Element).LineNumber} also lists other projects or unverified references; split it first");
+            removed.Add(item.Element);
+            removedTargets.UnionWith(item.Paths);
         }
 
+        if (removed.Count == 0) return (text, removedTargets, null);
         var lineStarts = LineStarts(text);
+        var elements = ElementSpans(text, lineStarts);
         var spans = new List<(int Start, int End)>();
         foreach (var group in removed.GroupBy(e => e.Parent))
         {
@@ -301,14 +341,53 @@ public static class PruneProjectRefCommand
             var emptied = parent is { Name.LocalName: "ItemGroup" }
                 && parent.Nodes().All(n => n is XElement e ? group.Contains(e) : n is XText t && string.IsNullOrWhiteSpace(t.Value));
             spans.AddRange(emptied
-                ? [WithoutBlankLineBefore(text, LineSpan(text, ElementSpan(text, lineStarts, parent!)))]
-                : group.Select(e => LineSpan(text, ElementSpan(text, lineStarts, e))));
+                ? [WithoutBlankLineBefore(text, LineSpan(text, Span(parent!)))]
+                : group.Select(e => LineSpan(text, Span(e))));
         }
 
         var result = text;
         foreach (var (start, end) in spans.OrderByDescending(s => s.Start))
             result = result.Remove(start, end - start);
-        return (result, null);
+        try
+        {
+            var parsed = XDocument.Parse(result);
+            var expected = items.Where(i => !removed.Contains(i.Element)).SelectMany(i => i.Paths).ToArray();
+            var actual = ReferenceItems(parsed, csprojPath).SelectMany(i => i.Paths).ToArray();
+            if (!expected.SequenceEqual(actual, PathComparer))
+                return (text, [], "the edited project references do not match the planned removal");
+        }
+        catch (XmlException e) { return (text, [], $"the edited project is not well-formed XML: {e.Message}"); }
+        return (result, removedTargets, null);
+
+        (int Start, int End) Span(XElement element)
+        {
+            var info = (IXmlLineInfo)element;
+            var start = lineStarts[info.LineNumber - 1] + info.LinePosition - 2;
+            return (start, elements[start]);
+        }
+    }
+
+    private sealed record ReferenceItem(XElement Element, string[] Paths, int IncludeCount, bool Unconditional);
+
+    private static IEnumerable<ReferenceItem> ReferenceItems(XDocument doc, string path)
+    {
+        var dir = Path.GetDirectoryName(path)!;
+        var references = doc.Descendants().Where(e => e.Name.LocalName == "ProjectReference").ToArray();
+        var altersReferences = references.Any(e => e.Attribute("Remove") is not null || e.Attribute("Update") is not null);
+        foreach (var element in references)
+        {
+            // These references order builds or run analyzers without making their assembly available.
+            if (Setting(element, "ReferenceOutputAssembly") is { } roa && roa.Equals("false", StringComparison.OrdinalIgnoreCase)) continue;
+            if (Setting(element, "OutputItemType") is { } oit && oit.Contains("Analyzer", StringComparison.OrdinalIgnoreCase)) continue;
+            var includes = (element.Attribute("Include")?.Value ?? "")
+                .Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var paths = includes.Where(i => i.IndexOfAny(['$', '@', '%', '*', '?']) < 0)
+                .Select(i => Path.GetFullPath(Path.Combine(dir, i.Replace('\\', Path.DirectorySeparatorChar)))).ToArray();
+            var unconditional = !altersReferences && element.Parent is { Name.LocalName: "ItemGroup" } group && group.Parent == doc.Root
+                && element.Attribute("Exclude") is null
+                && !element.Ancestors().Concat(element.DescendantsAndSelf()).Any(e => e.Attribute("Condition") is not null);
+            yield return new ReferenceItem(element, paths, includes.Length, unconditional);
+        }
     }
 
     private static string? Setting(XElement element, string name) =>
@@ -325,17 +404,29 @@ public static class PruneProjectRefCommand
         return starts;
     }
 
-    /// <summary>The element from its <c>&lt;</c> to the end of its end tag, or of its start tag if self-closing.</summary>
-    private static (int Start, int End) ElementSpan(string text, List<int> lineStarts, XElement element)
+    /// <summary>Pairs real start and end tags, so comment text cannot be mistaken for an end tag.</summary>
+    private static Dictionary<int, int> ElementSpans(string text, List<int> lineStarts)
     {
-        var info = (IXmlLineInfo)element;
-        // The line position is that of the name, one past the '<'.
-        var start = lineStarts[info.LineNumber - 1] + info.LinePosition - 2;
-        var close = TagEnd(text, start);
-        if (text[close - 1] == '/') return (start, close + 1);
-
-        var endTag = text.IndexOf("</" + element.Name.LocalName, close, StringComparison.Ordinal);
-        return (start, text.IndexOf('>', endTag) + 1);
+        using var source = new StringReader(text);
+        using var reader = XmlReader.Create(source, new XmlReaderSettings { DtdProcessing = DtdProcessing.Parse, XmlResolver = null });
+        var info = (IXmlLineInfo)reader;
+        var spans = new Dictionary<int, int>();
+        var starts = new Stack<int>();
+        while (reader.Read())
+        {
+            if (reader.NodeType == XmlNodeType.Element)
+            {
+                var start = lineStarts[info.LineNumber - 1] + info.LinePosition - 2;
+                if (reader.IsEmptyElement) spans.Add(start, TagEnd(text, start) + 1);
+                else starts.Push(start);
+            }
+            else if (reader.NodeType == XmlNodeType.EndElement)
+            {
+                var endTag = lineStarts[info.LineNumber - 1] + info.LinePosition - 3;
+                spans.Add(starts.Pop(), TagEnd(text, endTag) + 1);
+            }
+        }
+        return spans;
     }
 
     /// <summary>The '>' closing the tag opened at <paramref name="start"/>, skipping quoted attribute values.</summary>

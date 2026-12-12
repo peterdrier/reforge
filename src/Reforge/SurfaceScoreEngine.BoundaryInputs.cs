@@ -40,7 +40,7 @@ public sealed partial class SurfaceScoreEngine
             foreach (var m in c.Type.GetMembers().OfType<IMethodSymbol>())
             {
                 if (m.MethodKind != MethodKind.Ordinary) continue;
-                if (m.AssociatedSymbol is not null || m.IsImplicitlyDeclared) continue;
+                if (m.AssociatedSymbol is not null || m.IsImplicitlyDeclared || GeneratedCode.IsGenerated(m)) continue;
                 // Per-method, not per-type: an interface's members are implicitly public, but C# 8
                 // allows private/internal ones, and an input object reachable only through those is
                 // not on any boundary an external consumer can call.
@@ -110,7 +110,7 @@ public sealed partial class SurfaceScoreEngine
             foreach (var tree in compilation.SyntaxTrees)
             {
                 SemanticModel? model = null;
-                foreach (var inv in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+                foreach (var inv in GeneratedCode.HandwrittenNodes(tree.GetRoot(), compilation).OfType<InvocationExpressionSyntax>())
                 {
                     var name = inv.Expression switch
                     {
@@ -155,7 +155,7 @@ public sealed partial class SurfaceScoreEngine
                 var root = await tree.GetRootAsync(ct);
                 var callModel = compilation.GetSemanticModel(tree);
 
-                foreach (var inv in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                foreach (var inv in GeneratedCode.HandwrittenNodes(root, compilation).OfType<InvocationExpressionSyntax>())
                 {
                     if (inv.ArgumentList is null) continue;
                     foreach (var arg in inv.ArgumentList.Arguments)

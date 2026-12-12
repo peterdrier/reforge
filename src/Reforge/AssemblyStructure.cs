@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Reforge;
 
@@ -82,7 +83,7 @@ internal sealed class AssemblyStructure
             foreach (var type in SolutionClassifier.EnumerateAllTypes(compilation.Assembly.GlobalNamespace))
             {
                 ct.ThrowIfCancellationRequested();
-                if (type.IsImplicitlyDeclared) continue;
+                if (type.IsImplicitlyDeclared || GeneratedCode.IsGenerated(type)) continue;
                 if (type.TypeKind == TypeKind.Interface)
                 {
                     if (SurfaceVisibility.IsExported(type) && !IsMarker(type))
@@ -181,9 +182,9 @@ internal sealed class AssemblyStructure
         foreach (var tree in compilation.SyntaxTrees)
         {
             SemanticModel? model = null;
-            foreach (var token in tree.GetRoot(ct).DescendantTokens())
+            foreach (var node in GeneratedCode.HandwrittenNodes(tree.GetRoot(ct), compilation).OfType<SimpleNameSyntax>())
             {
-                if (token.ValueText != @interface.Name || token.Parent is not { } node) continue;
+                if (node.Identifier.ValueText != @interface.Name) continue;
                 model ??= compilation.GetSemanticModel(tree);
                 if (model.GetSymbolInfo(node, ct).Symbol is INamedTypeSymbol named
                     && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, @interface))
@@ -200,21 +201,22 @@ internal sealed class AssemblyStructure
     /// </summary>
     private static bool BearsBehaviour(INamedTypeSymbol type) =>
         type is { TypeKind: TypeKind.Class, IsStatic: false, IsRecord: false }
-        && type.GetMembers().Any(m => m is IMethodSymbol
+        && MethodBehaviourAnalyzer.SourceMethods(type).Any(m => m is
         {
             MethodKind: MethodKind.Ordinary, IsStatic: false, IsAbstract: false, IsOverride: false
         });
 
     /// <summary>An interface with no members of its own or inherited, so nothing to implement.</summary>
     private static bool IsMarker(INamedTypeSymbol @interface) =>
-        @interface.GetMembers().IsEmpty && @interface.AllInterfaces.All(i => i.GetMembers().IsEmpty);
+        @interface.GetMembers().All(GeneratedCode.IsGenerated)
+        && @interface.AllInterfaces.All(i => i.GetMembers().All(GeneratedCode.IsGenerated));
 
     /// <summary>The types a declaration's members are written in: fields, properties, events, parameters and returns.</summary>
     private static IEnumerable<ITypeSymbol> MemberTypes(INamedTypeSymbol type)
     {
         foreach (var member in type.GetMembers())
         {
-            if (member.IsImplicitlyDeclared) continue;
+            if (member.IsImplicitlyDeclared || GeneratedCode.IsGenerated(member)) continue;
             switch (member)
             {
                 case IFieldSymbol f: yield return f.Type; break;

@@ -19,6 +19,20 @@ permissions:
   contents: read
 
 jobs:
+  windows-safety:
+    name: Windows workspace and transform safety
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Exercise disk edits and workspace reloads
+        run: >
+          dotnet test test/Reforge.Tests/Reforge.Tests.csproj --configuration Release
+          --filter "FullyQualifiedName~TransformDiskSafetyTests|FullyQualifiedName~HotServer|FullyQualifiedName~McpServerTests|FullyQualifiedName~QueryIdentityTests"
+
   build-test:
     name: Build and test
     runs-on: ubuntu-latest

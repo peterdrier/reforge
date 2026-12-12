@@ -1,10 +1,6 @@
 using System.CommandLine;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading.Channels;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.MSBuild;
 
 namespace Reforge.Commands;
 
@@ -39,9 +35,6 @@ public static class ServeCommand
         return command;
     }
 
-    /// <summary>How long the watcher must stay quiet before a burst of file events is applied.</summary>
-    private static readonly TimeSpan Debounce = TimeSpan.FromMilliseconds(300);
-
     private static async Task RunAsync(string? solutionPath, int port, int idleMinutes, CancellationToken cancellationToken)
     {
         // Server messages go to the stderr captured here, never to Console.Error: a request
@@ -49,30 +42,33 @@ public static class ServeCommand
         // concurrently with requests, so a reload line would otherwise land in someone's output.
         var log = Console.Error;
 
-        log.WriteLine("Loading workspace...");
-        var (solution, workspace) = await OpenWorkspaceCold(solutionPath, log);
-
-        // Set hot workspace so commands skip re-opening
-        WorkspaceHelper.HotSolution = solution;
-
-        var solutionFilePath = solution.FilePath!;
-        var solutionDir = Path.GetDirectoryName(solutionFilePath) ?? Directory.GetCurrentDirectory();
-        var portFile = Path.Combine(solutionDir, ".reforge-port");
-
         // Shutdown is triggered by Ctrl+C (framework token), the `stop` command (shutdown
         // sentinel), or the idle timeout — all converge on this token so the finally block's
         // cleanup runs exactly once.
         using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var identity = WorkspaceIdentity.Resolve(solutionPath);
+        var portFile = ServerClient.PortFilePath(identity);
+        Directory.CreateDirectory(Path.GetDirectoryName(portFile)!);
+        using var portLock = ReservePortFile(portFile, identity);
+        var instance = Guid.NewGuid();
+        var pendingPortFile = $"{portFile}.{instance:N}.tmp";
 
-        // Watcher callbacks only ever write to this channel; one loop owns every reload. Writing to
-        // a completed channel is a no-op, so a late event during shutdown touches nothing disposed.
-        var changes = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
-        var reloadLoop = RunReloadLoopAsync(changes.Reader, solutionFilePath, log, shutdownCts.Token);
+        log.WriteLine("Loading workspace...");
+        await using var workspace = await HotWorkspace.OpenAsync(identity, log, shutdownCts.Token);
 
         TcpListener? listener = null;
-        FileSystemWatcher[] watchers = [];
         Timer? idleTimer = null;
-        var portFileWritten = false;
+        var stoppedListening = false;
+        void StopListening()
+        {
+            if (stoppedListening) return;
+            stoppedListening = true;
+            listener?.Stop();
+            RemovePortFile(portFile, log);
+            RemovePortFile(pendingPortFile, log);
+            portLock.Dispose();
+        }
+
         try
         {
             listener = new TcpListener(IPAddress.Loopback, port);
@@ -82,14 +78,13 @@ public static class ServeCommand
             // Write port file. The contents carry the protocol version as well as the port — see
             // ServerClient: it is the only place a client and server built from different commits
             // can discover the mismatch before committing to a wire format neither can parse.
-            await File.WriteAllTextAsync(portFile, ServerClient.FormatPortFile(actualPort), cancellationToken);
-            portFileWritten = true;
+            var advertisement = ServerClient.FormatPortFile(actualPort, identity, instance);
+            await File.WriteAllTextAsync(pendingPortFile, advertisement, cancellationToken);
+            File.Move(pendingPortFile, portFile, overwrite: true);
 
             log.WriteLine($"Reforge server listening on port {actualPort}");
             log.WriteLine($"Port file: {portFile}");
             log.WriteLine("Press Ctrl+C to stop.");
-
-            watchers = StartWatchers(solutionDir, solutionFilePath, changes.Writer, log);
 
             var idleMs = idleMinutes > 0 ? idleMinutes * 60_000 : Timeout.Infinite;
             if (idleMs != Timeout.Infinite)
@@ -119,7 +114,7 @@ public static class ServeCommand
                 idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
 
                 // Process clients sequentially — Roslyn isn't thread-safe for mutations
-                await HandleClientAsync(client, shutdownCts);
+                await HandleClientAsync(client, workspace, instance, shutdownCts, StopListening);
 
                 idleTimer?.Change(idleMs, Timeout.Infinite);
             }
@@ -130,200 +125,34 @@ public static class ServeCommand
             // channel is stopped and awaited before anything it touches goes away.
             if (idleTimer is not null)
                 await idleTimer.DisposeAsync(); // waits out a callback already running
-            foreach (var watcher in watchers)
-                watcher.Dispose();
-            changes.Writer.TryComplete();
             shutdownCts.Cancel();
-            await reloadLoop; // never faults; it logs its own failures
-            listener?.Stop();
-            WorkspaceHelper.HotSolution = null;
-            workspace.Dispose();
-
-            if (portFileWritten)
-            {
-                // Best effort: a locked or permission-denied port file must not turn a clean
-                // shutdown into a failure. `stop` and the client both treat a stale one as no server.
-                try { File.Delete(portFile); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    log.WriteLine($"Could not remove port file {portFile}: {ex.Message}");
-                }
-            }
+            StopListening();
         }
     }
 
-    private static async Task<(Solution, MSBuildWorkspace)> OpenWorkspaceCold(string? solutionPath, TextWriter log)
+    private static FileStream ReservePortFile(string portFile, WorkspaceIdentity identity)
     {
-        var resolved = solutionPath ?? WorkspaceHelper.FindSolutionFile();
-
-        var workspace = MSBuildWorkspace.Create();
-        workspace.RegisterWorkspaceFailedHandler(e =>
+        try { return ServerClient.LockPortFile(portFile); }
+        catch (IOException ex)
         {
-            log.WriteLine($"workspace: {e.Diagnostic.Message}");
-        });
-
-        var solution = await workspace.OpenSolutionAsync(resolved);
-        return (solution, workspace);
+            throw new InvalidOperationException(
+                $"Could not reserve the hot server endpoint for {identity.Path} (configuration '{identity.Configuration}'). " +
+                $"Another server may be running. {ex.Message}", ex);
+        }
     }
 
-    /// <summary>
-    /// Two watchers: one for source files and the build inputs that decide which sources exist, one
-    /// for folders — moving or deleting a folder raises one event for the folder and none for the
-    /// files in it, so without the second a folder move would leave the solution stale.
-    /// </summary>
-    internal static FileSystemWatcher[] StartWatchers(
-        string root, string solutionFilePath, ChannelWriter<string> changes, TextWriter log)
+    private static void RemovePortFile(string path, TextWriter log)
     {
-        void Enqueue(string path)
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            if (!IncrementalWorkspaceUpdater.IsIgnored(root, path))
-                changes.TryWrite(path);
-        }
-
-        var files = new FileSystemWatcher(root)
-        {
-            IncludeSubdirectories = true,
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
-            InternalBufferSize = 64 * 1024
-        };
-        foreach (var filter in new[]
-                 {
-                     "*.cs", "*.csproj", "*.slnx", "*.sln",
-                     "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"
-                 })
-            files.Filters.Add(filter);
-
-        var folders = new FileSystemWatcher(root)
-        {
-            IncludeSubdirectories = true,
-            NotifyFilter = NotifyFilters.DirectoryName,
-            InternalBufferSize = 64 * 1024
-        };
-
-        var watchers = new[] { files, folders };
-        foreach (var watcher in watchers)
-        {
-            watcher.Changed += (_, e) => Enqueue(e.FullPath);
-            watcher.Created += (_, e) => Enqueue(e.FullPath);
-            watcher.Deleted += (_, e) => Enqueue(e.FullPath);
-            watcher.Renamed += (_, e) =>
-            {
-                Enqueue(e.OldFullPath);
-                Enqueue(e.FullPath);
-            };
-            // A buffer overflow means events were lost, so nothing short of a full reload is
-            // trustworthy. The solution file is a build input, which forces exactly that.
-            watcher.Error += (_, e) =>
-            {
-                log.WriteLine($"File watcher error ({e.GetException().Message}); scheduling a full reload.");
-                changes.TryWrite(solutionFilePath);
-            };
-            watcher.EnableRaisingEvents = true;
-        }
-
-        return watchers;
-    }
-
-    /// <summary>
-    /// The only writer of <see cref="WorkspaceHelper.HotSolution"/> while the server runs. Batches
-    /// file events until the watcher is quiet for <see cref="Debounce"/>, then applies them. Events
-    /// that arrive during a reload queue up for the next batch rather than being dropped. Exits
-    /// when <paramref name="ct"/> is cancelled or the channel completes, and never faults: a failed
-    /// reload is logged and the previous solution stays live.
-    /// </summary>
-    internal static async Task RunReloadLoopAsync(
-        ChannelReader<string> changes, string solutionFilePath, TextWriter log, CancellationToken ct)
-    {
-        var batch = new HashSet<string>(StringComparer.Ordinal);
-        var fullReloadPending = false;
-        try
-        {
-            while (await changes.WaitToReadAsync(ct))
-            {
-                Drain(changes, batch);
-                do await Task.Delay(Debounce, ct);
-                while (Drain(changes, batch) > 0);
-
-                try
-                {
-                    await ApplyChangesAsync(batch, solutionFilePath, forceFullReload: fullReloadPending, log, ct);
-                    fullReloadPending = false;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                {
-                    // Remember that the solution missed a batch so a later single-file edit cannot
-                    // apply incrementally on top of stale project state.
-                    fullReloadPending = true;
-                    log.WriteLine($"Reload failed: {ex.Message}");
-                }
-                batch.Clear();
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // shutting down
+            log.WriteLine($"Could not remove port file {path}: {ex.Message}");
         }
     }
 
-    private static int Drain(ChannelReader<string> changes, HashSet<string> batch)
-    {
-        var count = 0;
-        for (; changes.TryRead(out var path); count++)
-            batch.Add(path);
-        return count;
-    }
-
-    private static async Task ApplyChangesAsync(
-        IReadOnlyCollection<string> paths, string solutionFilePath, bool forceFullReload, TextWriter log, CancellationToken ct)
-    {
-        var current = WorkspaceHelper.HotSolution;
-        if (current is null) return;
-
-        var sw = Stopwatch.StartNew();
-        string fullReloadReason;
-        if (forceFullReload)
-        {
-            fullReloadReason = "previous reload failed";
-        }
-        else
-        {
-            var result = await IncrementalWorkspaceUpdater.ApplyAsync(current, paths, ct);
-            if (result.Solution is not null)
-            {
-                if (result.FilesApplied == 0) return;
-
-                // Immutable snapshot swap: a query already running keeps the Solution it started with.
-                WorkspaceHelper.HotSolution = result.Solution;
-                log.WriteLine($"Workspace incrementally updated ({result.FilesApplied} file(s)) in {sw.ElapsedMilliseconds}ms");
-                return;
-            }
-            fullReloadReason = result.FullReloadReason ?? "incremental update declined";
-        }
-
-        log.WriteLine($"File changes need a full reload ({fullReloadReason}); reloading workspace...");
-        var workspace = MSBuildWorkspace.Create();
-        workspace.RegisterWorkspaceFailedHandler(_ =>
-        {
-            // Suppress diagnostics during reload
-        });
-        Solution reloaded;
-        try
-        {
-            reloaded = await workspace.OpenSolutionAsync(solutionFilePath, cancellationToken: ct);
-        }
-        catch
-        {
-            workspace.Dispose();
-            throw;
-        }
-
-        // Swap, and let the previous workspace be collected rather than disposed: an in-flight
-        // query may still hold a Solution from it.
-        WorkspaceHelper.HotSolution = reloaded;
-        log.WriteLine($"Workspace reloaded in {sw.ElapsedMilliseconds}ms");
-    }
-
-    private static async Task HandleClientAsync(TcpClient client, CancellationTokenSource shutdownCts)
+    private static async Task HandleClientAsync(
+        TcpClient client, HotWorkspace workspace, Guid instance, CancellationTokenSource shutdownCts,
+        Action stopListening)
     {
         using (client)
         {
@@ -331,10 +160,13 @@ public static class ServeCommand
             try
             {
                 var stream = client.GetStream();
-                using var reader = new StreamReader(stream);
+                // Keep the socket open for the error frame if request handling throws.
+                using var reader = new StreamReader(stream, leaveOpen: true);
                 writer = new StreamWriter(stream) { AutoFlush = true };
 
-                var result = await RunRequestAsync(reader, shutdownCts);
+                var result = await RunRequestAsync(reader, shutdownCts, workspace, instance);
+                if (shutdownCts.IsCancellationRequested)
+                    stopListening(); // Release the endpoint before acknowledging shutdown.
                 await WriteResultAsync(writer, result);
             }
             catch (Exception ex)
@@ -365,14 +197,14 @@ public static class ServeCommand
     }
 
     /// <summary>One request's outcome: the command's exit code and each output stream, kept apart.</summary>
-    internal readonly record struct RequestResult(int ExitCode, string Stderr, string Stdout);
+    internal readonly record struct RequestResult(int ExitCode, string Stderr, string Stdout, bool WorkspaceMismatch = false);
 
     /// <summary>
     /// Reads one request and runs it. Separated from the socket handling so the caller can always
     /// produce a response, including when this throws.
     /// </summary>
     internal static async Task<RequestResult> RunRequestAsync(
-        StreamReader reader, CancellationTokenSource shutdownCts)
+        StreamReader reader, CancellationTokenSource shutdownCts, HotWorkspace? workspace = null, Guid? instance = null)
     {
         // Read the whole request, not a fixed number of lines: the argument payload is
         // length-prefixed and may contain newlines, so the frame ends at end-of-stream. The client
@@ -388,13 +220,14 @@ public static class ServeCommand
         if (string.IsNullOrWhiteSpace(request))
             return new RequestResult(1, $"error: empty command{Environment.NewLine}", "");
 
-        // Shutdown sentinel from the `stop` command — ack, then trip the cancellation that
-        // unwinds the accept loop and runs cleanup. Deliberately a bare line rather than a framed
-        // request, so `stop` from any build can always shut a server down.
-        if (request.Trim() == ServerClient.ShutdownRequest)
+        // Shutdown is independent of request framing. The instance marker keeps an advertisement
+        // left by a dead process from stopping a different server that inherited its port.
+        var trimmedRequest = request.Trim();
+        if (trimmedRequest == ServerClient.ShutdownRequest ||
+            (instance is { } id && trimmedRequest == ServerClient.ScopedShutdownRequest(id)))
         {
             shutdownCts.Cancel();
-            return new RequestResult(0, "", $"ok: shutting down{Environment.NewLine}");
+            return new RequestResult(0, "", ServerClient.ShutdownAcknowledgement + Environment.NewLine);
         }
 
         var parsed = ServerClient.ParseRequest(request);
@@ -405,7 +238,7 @@ public static class ServeCommand
         // The client's working directory travels with the request, so a relative
         // --config/--baseline/--append resolves against the caller's directory rather than wherever
         // `reforge serve` happened to start.
-        var (clientWorkingDirectory, args) = parsed.Value;
+        var (clientWorkingDirectory, args, identity) = parsed.Value;
         if (args.Length == 0)
             return new RequestResult(1, $"error: empty command{Environment.NewLine}", "");
 
@@ -421,6 +254,11 @@ public static class ServeCommand
                 $"error: '{name}' is not a command the reforge server can run.{Environment.NewLine}", "");
         }
 
+        if (workspace is not null && !workspace.Identity.Matches(identity))
+            return new RequestResult(1, "", "", WorkspaceMismatch: true);
+
+        using var lease = workspace is null ? null : await workspace.AcquireAsync(shutdownCts.Token);
+
         // Capture both streams. stderr used to go to TextWriter.Null, which threw away the only
         // actionable message some commands produce — `section-shape --section <unknown>` reports
         // the bad filter on stderr and then prints a legitimate-looking empty result on stdout.
@@ -434,10 +272,11 @@ public static class ServeCommand
         // Adopting the client's directory is safe because the accept loop is sequential (see the
         // comment there — Roslyn is not thread-safe for mutation), so no other request observes it.
         var serverWorkingDirectory = Directory.GetCurrentDirectory();
-        TrySetCurrentDirectory(clientWorkingDirectory);
-
         try
         {
+            if (!TrySetCurrentDirectory(clientWorkingDirectory) && workspace is not null)
+                return new RequestResult(1, "", "", WorkspaceMismatch: true);
+
             var solutionOption = new Option<string?>("--solution")
             {
                 Recursive = true
@@ -466,7 +305,12 @@ public static class ServeCommand
                          relayEligibleOnly: true))
                 rootCommand.Add(command);
 
-            var exitCode = await rootCommand.Parse(args).InvokeAsync();
+            var commandLine = rootCommand.Parse(args);
+            if (workspace is not null && !MatchesRequest(commandLine.GetValue(solutionOption), workspace.Identity))
+                return new RequestResult(1, "", "", WorkspaceMismatch: true);
+
+            using var snapshot = lease is null ? null : WorkspaceHelper.UseSnapshot(lease.Snapshot);
+            var exitCode = await commandLine.InvokeAsync();
             return new RequestResult(exitCode, capturedErr.ToString(), capturedOut.ToString());
         }
         finally
@@ -478,14 +322,25 @@ public static class ServeCommand
     }
 
     /// <summary>
-    /// Best-effort <c>chdir</c>. A client may send a directory this process cannot enter (deleted,
-    /// or on a machine-local path a container does not share); that is not worth failing the whole
-    /// request over, since only relative path arguments depend on it.
+    /// Tries to adopt the request working directory so relative arguments have their client meaning.
     /// </summary>
-    private static void TrySetCurrentDirectory(string? directory)
+    private static bool TrySetCurrentDirectory(string? directory)
     {
-        if (string.IsNullOrWhiteSpace(directory)) return;
-        try { Directory.SetCurrentDirectory(directory); } catch { /* keep the current directory */ }
+        if (string.IsNullOrWhiteSpace(directory)) return false;
+        try { Directory.SetCurrentDirectory(directory); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool MatchesRequest(string? solutionPath, WorkspaceIdentity identity)
+    {
+        try { return identity.Matches(WorkspaceIdentity.Resolve(solutionPath)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -494,5 +349,7 @@ public static class ServeCommand
     /// apart; see <see cref="ServerClient.FormatResponse"/> for why it is length-prefixed.
     /// </summary>
     private static async Task WriteResultAsync(StreamWriter writer, RequestResult result)
-        => await writer.WriteAsync(ServerClient.FormatResponse(result.ExitCode, result.Stderr, result.Stdout));
+        => await writer.WriteAsync(result.WorkspaceMismatch
+            ? ServerClient.WorkspaceMismatch
+            : ServerClient.FormatResponse(result.ExitCode, result.Stderr, result.Stdout));
 }

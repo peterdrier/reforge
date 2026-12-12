@@ -26,15 +26,35 @@ public static class CodeHealthAnalyzer
     public static async Task<List<TypeHealthReport>> AnalyzeAsync(
         Solution solution, string? namespaceFilter, CancellationToken ct)
     {
-        // 1. Collect all source-defined named types.
-        //    sourceTypeNames includes ALL source types (interfaces, enums, etc.) for coupling lookup.
-        //    allTypes includes only concrete types that will get health reports.
-        var allTypes = new List<(INamedTypeSymbol Symbol, SemanticModel Model, SyntaxNode DeclNode)>();
-        var sourceTypeNames = new HashSet<string>();
+        var (types, names) = await CollectTypesAsync(solution, ct);
+        var coupling = ComputeCoupling(types, names);
+        var solutionDir = LocationHelper.GetSolutionDirectory(solution);
+        var reports = new List<TypeHealthReport>();
+        foreach (var (name, type) in types)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (symbol, model) = type;
+            if (namespaceFilter is not null &&
+                !symbol.ContainingNamespace.ToDisplayString().StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
 
+            var (outgoing, incoming) = coupling[name];
+            var row = await DescribeAsync(symbol, model, name, outgoing, incoming, solutionDir, ct);
+            if (row is not null) reports.Add(row);
+        }
+        return reports;
+    }
+
+    private sealed record SourceType(INamedTypeSymbol Symbol, SemanticModel Model);
+
+    private static async Task<(Dictionary<string, SourceType> Types, HashSet<string> Names)> CollectTypesAsync(
+        Solution solution, CancellationToken ct)
+    {
+        var allTypes = new Dictionary<string, SourceType>();
+        var sourceTypeNames = new HashSet<string>();
         foreach (var project in solution.Projects)
         {
-            if (ct.IsCancellationRequested) break;
+            ct.ThrowIfCancellationRequested();
 
             // Skip test projects
             if (SolutionClassifier.IsTestProject(project))
@@ -61,7 +81,8 @@ public static class CodeHealthAnalyzer
                     if (symbol.IsImplicitlyDeclared) continue;
 
                     // Register ALL source types for coupling lookup
-                    sourceTypeNames.Add(symbol.ToDisplayString());
+                    var name = symbol.ToDisplayString();
+                    sourceTypeNames.Add(name);
 
                     // Only analyze concrete non-enum types for health reports
                     if (symbol.TypeKind == TypeKind.Interface) continue;
@@ -69,170 +90,125 @@ public static class CodeHealthAnalyzer
                     if (symbol.IsAbstract && symbol.GetMembers().OfType<IMethodSymbol>()
                             .All(m => m.IsAbstract || m.IsImplicitlyDeclared)) continue;
 
-                    // Namespace filter (only for analyzed types, not for coupling lookup)
-                    if (namespaceFilter is not null)
-                    {
-                        var ns = symbol.ContainingNamespace?.ToDisplayString() ?? "";
-                        if (!ns.StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                    }
-
-                    allTypes.Add((symbol, model, typeDecl));
+                    allTypes.TryAdd(name, new SourceType(symbol, model));
                 }
             }
         }
+        return (allTypes, sourceTypeNames);
+    }
 
-        // Deduplicate by qualified name (same type may appear in multiple compilations for
-        // multi-project solutions where projects reference each other)
-        var deduped = allTypes
-            .GroupBy(t => t.Symbol.ToDisplayString())
-            .Select(g => g.First())
+    // All production types contribute to risk, even if a filter hides their own rows.
+    private static Dictionary<string, (int Outgoing, int Incoming)> ComputeCoupling(
+        Dictionary<string, SourceType> types, HashSet<string> names)
+    {
+        var incoming = names.ToDictionary(n => n, _ => new HashSet<string>());
+        var outgoing = new Dictionary<string, int>();
+        foreach (var (name, type) in types)
+        {
+            var dependencies = ComputeEfferentDependencies(type.Symbol, names);
+            outgoing[name] = dependencies.Count;
+            foreach (var dependency in dependencies)
+                incoming[dependency].Add(name);
+        }
+
+        // Include clients of an implemented interface once, even if they also use the class.
+        foreach (var (name, type) in types)
+            foreach (var iface in type.Symbol.Interfaces)
+                if (incoming.TryGetValue(iface.ToDisplayString(), out var clients))
+                    incoming[name].UnionWith(clients);
+
+        return types.Keys.ToDictionary(n => n, n => (outgoing[n], incoming[n].Count));
+    }
+
+    private static async Task<TypeHealthReport?> DescribeAsync(INamedTypeSymbol symbol, SemanticModel model,
+        string qualifiedName, int ce, int ca, string solutionDir, CancellationToken ct)
+    {
+        // Lines — sum across all declarations so a partial type spanning multiple files
+        // reports its full source size, not just one part. Skip generated obj/ declarations
+        // to keep this "total source lines" (consistent with the collection-time filter).
+        int lines = 0;
+        foreach (var declRef in symbol.DeclaringSyntaxReferences)
+        {
+            var declPath = declRef.SyntaxTree.FilePath ?? "";
+            if (declPath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") ||
+                declPath.Contains("/obj/"))
+                continue;
+            var node = await declRef.GetSyntaxAsync(ct);
+            var lineSpan = node.GetLocation().GetLineSpan();
+            lines += lineSpan.EndLinePosition.Line - lineSpan.StartLinePosition.Line + 1;
+        }
+
+        // Methods and cyclomatic complexity
+        var methods = symbol.GetMembers().OfType<IMethodSymbol>()
+            .Where(m => !m.IsImplicitlyDeclared && m.MethodKind is MethodKind.Ordinary or MethodKind.Constructor)
             .ToList();
 
-        // 2. Build dependency map (efferent coupling)
-        //    key = qualified type name, value = set of qualified type names it depends on
-        var dependsOn = new Dictionary<string, HashSet<string>>();
-        foreach (var (symbol, model, declNode) in deduped)
-        {
-            var key = symbol.ToDisplayString();
-            var deps = ComputeEfferentDependencies(symbol, sourceTypeNames);
-            dependsOn[key] = deps;
-        }
+        int methodCount = methods.Count;
+        int maxCC = 0;
+        string maxCCMethod = "";
 
-        // 3. Invert to get afferent coupling (who depends on me)
-        var dependedOnBy = new Dictionary<string, HashSet<string>>();
-        foreach (var name in sourceTypeNames)
-            dependedOnBy[name] = new HashSet<string>();
-
-        foreach (var (typeName, deps) in dependsOn)
+        foreach (var method in methods)
         {
-            foreach (var dep in deps)
+            var methodDecl = method.DeclaringSyntaxReferences.FirstOrDefault();
+            if (methodDecl is null) continue;
+            var methodNode = await methodDecl.GetSyntaxAsync(ct);
+
+            // Find body (block or expression body)
+            SyntaxNode? body = methodNode switch
             {
-                if (dependedOnBy.TryGetValue(dep, out var set))
-                    set.Add(typeName);
-            }
-        }
+                MethodDeclarationSyntax m => (SyntaxNode?)m.Body ?? m.ExpressionBody,
+                ConstructorDeclarationSyntax c => (SyntaxNode?)c.Body ?? c.ExpressionBody,
+                _ => null
+            };
 
-        // 3b. Propagate interface dependents to implementations.
-        // In DI codebases, types depend on IFoo, not Foo. Transfer IFoo's dependents to Foo.
-        foreach (var (symbol, _, _) in deduped)
-        {
-            var implName = symbol.ToDisplayString();
-            foreach (var iface in symbol.Interfaces)
+            if (body is null) continue;
+
+            int cc = ComputeCyclomaticComplexity(body);
+            if (cc > maxCC)
             {
-                var ifaceName = iface.ToDisplayString();
-                if (dependedOnBy.TryGetValue(ifaceName, out var ifaceDeps))
-                {
-                    if (!dependedOnBy.ContainsKey(implName))
-                        dependedOnBy[implName] = new HashSet<string>();
-                    foreach (var dep in ifaceDeps)
-                        dependedOnBy[implName].Add(dep);
-                }
+                maxCC = cc;
+                maxCCMethod = method.Name;
             }
         }
 
-        // 4. Compute per-type metrics
-        var solutionDir = LocationHelper.GetSolutionDirectory(solution);
-        var reports = new List<TypeHealthReport>();
+        // Skip small types (< 5 methods or < 50 lines)
+        if (methodCount < 5 && lines < 50)
+            return null;
 
-        foreach (var (symbol, model, declNode) in deduped)
+        double instability = (ca + ce) > 0 ? (double)ce / (ca + ce) : 0;
+
+        // Cohesion (LCOM4-like)
+        var (cohesion, clusterCount) = await ComputeCohesionAsync(symbol, model, ct);
+
+        // Composite score
+        int score = ComputeCompositeScore(maxCC, lines, ce, ca, cohesion);
+
+        // File location
+        var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
+        string file = "";
+        int line = 0;
+        if (location is not null)
         {
-            if (ct.IsCancellationRequested) break;
-
-            var qualifiedName = symbol.ToDisplayString();
-
-            // Lines — sum across all declarations so a partial type spanning multiple files
-            // reports its full source size, not just one part. Skip generated obj/ declarations
-            // to keep this "total source lines" (consistent with the collection-time filter).
-            int lines = 0;
-            foreach (var declRef in symbol.DeclaringSyntaxReferences)
-            {
-                var declPath = declRef.SyntaxTree.FilePath ?? "";
-                if (declPath.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") ||
-                    declPath.Contains("/obj/"))
-                    continue;
-                var node = await declRef.GetSyntaxAsync(ct);
-                var lineSpan = node.GetLocation().GetLineSpan();
-                lines += lineSpan.EndLinePosition.Line - lineSpan.StartLinePosition.Line + 1;
-            }
-
-            // Methods and cyclomatic complexity
-            var methods = symbol.GetMembers().OfType<IMethodSymbol>()
-                .Where(m => !m.IsImplicitlyDeclared && m.MethodKind is MethodKind.Ordinary or MethodKind.Constructor)
-                .ToList();
-
-            int methodCount = methods.Count;
-            int maxCC = 0;
-            string maxCCMethod = "";
-
-            foreach (var method in methods)
-            {
-                var methodDecl = method.DeclaringSyntaxReferences.FirstOrDefault();
-                if (methodDecl is null) continue;
-                var methodNode = await methodDecl.GetSyntaxAsync(ct);
-
-                // Find body (block or expression body)
-                SyntaxNode? body = methodNode switch
-                {
-                    MethodDeclarationSyntax m => (SyntaxNode?)m.Body ?? m.ExpressionBody,
-                    ConstructorDeclarationSyntax c => (SyntaxNode?)c.Body ?? c.ExpressionBody,
-                    _ => null
-                };
-
-                if (body is null) continue;
-
-                int cc = ComputeCyclomaticComplexity(body);
-                if (cc > maxCC)
-                {
-                    maxCC = cc;
-                    maxCCMethod = method.Name;
-                }
-            }
-
-            // Skip small types (< 5 methods or < 50 lines)
-            if (methodCount < 5 && lines < 50)
-                continue;
-
-            // Coupling
-            var ce = dependsOn.TryGetValue(qualifiedName, out var ceSet) ? ceSet.Count : 0;
-            var ca = dependedOnBy.TryGetValue(qualifiedName, out var caSet) ? caSet.Count : 0;
-            double instability = (ca + ce) > 0 ? (double)ce / (ca + ce) : 0;
-
-            // Cohesion (LCOM4-like)
-            var (cohesion, clusterCount) = await ComputeCohesionAsync(symbol, model, ct);
-
-            // Composite score
-            int score = ComputeCompositeScore(maxCC, lines, ce, ca, cohesion);
-
-            // File location
-            var location = symbol.Locations.FirstOrDefault(l => l.IsInSource);
-            string file = "";
-            int line = 0;
-            if (location is not null)
-            {
-                file = LocationHelper.NormalizePath(location.GetLineSpan().Path, solutionDir);
-                line = location.GetLineSpan().StartLinePosition.Line + 1;
-            }
-
-            reports.Add(new TypeHealthReport(
-                Name: symbol.Name,
-                QualifiedName: qualifiedName,
-                File: file,
-                Line: line,
-                Score: score,
-                Lines: lines,
-                MethodCount: methodCount,
-                MaxCyclomaticComplexity: maxCC,
-                MaxComplexityMethod: maxCCMethod,
-                DependencyCount: ce,
-                DependentCount: ca,
-                Instability: instability,
-                CohesionScore: cohesion,
-                FieldClusterCount: clusterCount
-            ));
+            file = LocationHelper.NormalizePath(location.GetLineSpan().Path, solutionDir);
+            line = location.GetLineSpan().StartLinePosition.Line + 1;
         }
 
-        return reports;
+        return new TypeHealthReport(
+            Name: symbol.Name,
+            QualifiedName: qualifiedName,
+            File: file,
+            Line: line,
+            Score: score,
+            Lines: lines,
+            MethodCount: methodCount,
+            MaxCyclomaticComplexity: maxCC,
+            MaxComplexityMethod: maxCCMethod,
+            DependencyCount: ce,
+            DependentCount: ca,
+            Instability: instability,
+            CohesionScore: cohesion,
+            FieldClusterCount: clusterCount
+        );
     }
 
     private static int ComputeCyclomaticComplexity(SyntaxNode methodBody)

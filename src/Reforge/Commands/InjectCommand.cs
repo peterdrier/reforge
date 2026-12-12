@@ -210,13 +210,13 @@ public static class InjectCommand
         return list.WithParameters(SyntaxFactory.SeparatedList(nodes, parameters.GetSeparators().Append(separator)));
     }
 
-    /// <summary>The constructor with the parameter added and the field assigned last, or null when it has no body.</summary>
+    /// <summary>The constructor with the parameter added and the field assigned, or null when it has no body.</summary>
     private static ConstructorDeclarationSyntax? WithDependency(ConstructorDeclarationSyntax constructor,
         ParameterSyntax parameter, StatementSyntax assignment, SyntaxTrivia eol)
     {
         constructor = constructor.WithParameterList(Append(constructor.ParameterList, parameter));
         if (constructor.Body is { } body)
-            return constructor.WithBody(AppendStatement(body, assignment, eol));
+            return constructor.WithBody(PrependStatement(body, assignment, eol));
         if (constructor.ExpressionBody is not { } arrow)
             return null;
 
@@ -237,22 +237,23 @@ public static class InjectCommand
         return constructor.WithExpressionBody(null).WithSemicolonToken(default).WithBody(block);
     }
 
-    private static BlockSyntax AppendStatement(BlockSyntax block, StatementSyntax statement, SyntaxTrivia eol)
+    private static BlockSyntax PrependStatement(BlockSyntax block, StatementSyntax statement, SyntaxTrivia eol)
     {
         var multiline = block.OpenBraceToken.TrailingTrivia.Any(SyntaxKind.EndOfLineTrivia);
-        if (!multiline)
-            statement = statement.WithLeadingTrivia(block.Statements.Count == 0 ? default : SyntaxFactory.TriviaList())
-                .WithTrailingTrivia(SyntaxFactory.Space);
-        else if (block.Statements.Count > 0)
-            statement = statement.WithLeadingTrivia(TransformRunner.Indent(block.Statements[^1])).WithTrailingTrivia(eol);
+        if (multiline)
+        {
+            var indent = block.Statements.Count > 0
+                ? TransformRunner.Indent(block.Statements[0])
+                : Indent(block.CloseBraceToken).Add(SyntaxFactory.Whitespace("    "));
+            statement = statement.WithLeadingTrivia(indent).WithTrailingTrivia(eol);
+        }
         else
-            statement = statement.WithLeadingTrivia(Indent(block.CloseBraceToken).Add(SyntaxFactory.Whitespace("    "))).WithTrailingTrivia(eol);
-
-        if (!multiline && block.Statements.Count > 0 && !block.Statements[^1].GetTrailingTrivia().Any(SyntaxKind.WhitespaceTrivia))
-            block = block.ReplaceNode(block.Statements[^1], block.Statements[^1].WithTrailingTrivia(SyntaxFactory.Space));
-        if (!multiline && block.Statements.Count == 0 && !block.OpenBraceToken.TrailingTrivia.Any(SyntaxKind.WhitespaceTrivia))
-            block = block.WithOpenBraceToken(block.OpenBraceToken.WithTrailingTrivia(SyntaxFactory.Space));
-        return block.AddStatements(statement);
+        {
+            if (block.OpenBraceToken.TrailingTrivia.Count == 0)
+                block = block.WithOpenBraceToken(block.OpenBraceToken.WithTrailingTrivia(SyntaxFactory.Space));
+            statement = statement.WithTrailingTrivia(SyntaxFactory.Space);
+        }
+        return block.WithStatements(block.Statements.Insert(0, statement));
     }
 
     private static SyntaxTriviaList Indent(SyntaxToken token) =>

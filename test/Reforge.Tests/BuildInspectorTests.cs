@@ -306,7 +306,8 @@ public class WorkspaceLoadFailureTests
             {
                 var (failures, messages, loaded, total) = BuildInspector.InspectLoad(solution);
 
-                Assert.Contains(WorkspaceHelper.FailureMessages, m => m.Contains(".dcproj", StringComparison.Ordinal));
+                Assert.Contains(WorkspaceHelper.SnapshotOf(solution)!.Diagnostics,
+                    diagnostic => diagnostic.Message.Contains(".dcproj", StringComparison.Ordinal));
                 Assert.Equal((1, 0, 1), (failures, loaded, total));
                 var message = Assert.Single(messages);
                 Assert.StartsWith("Project file not found", message, StringComparison.Ordinal);

@@ -116,7 +116,7 @@ internal sealed class ContentsGraph
             {
                 if (GeneratedCode.IsGenerated(tree)) continue;
                 var model = compilation.GetSemanticModel(tree);
-                foreach (var node in (await tree.GetRootAsync(ct)).DescendantNodes())
+                foreach (var node in GeneratedCode.HandwrittenNodes(await tree.GetRootAsync(ct), compilation))
                 {
                     string? from = null;
                     foreach (var referenced in Referenced(node, model, filter, ct))

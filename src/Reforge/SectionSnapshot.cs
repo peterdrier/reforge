@@ -259,8 +259,17 @@ public static class SectionSnapshotAnalyzer
     /// </summary>
     internal static string ConfigHash(SurfaceScoreConfig config)
     {
-        var json = JsonSerializer.Serialize(config);
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)))[..8];
+        // Map insertion order depends on which keys the file overrode. Hash the
+        // effective values using the canonical names of the rules we actually read.
+        var effective = JsonSerializer.SerializeToNode(config)!.AsObject();
+        foreach (var key in config.Unrecognized?.Keys.AsEnumerable() ?? [])
+            effective.Remove(key);
+        effective[nameof(config.Weights)] = JsonSerializer.SerializeToNode(
+            SurfaceScoreConfig.KnownWeights.Order(StringComparer.Ordinal).ToDictionary(k => k, config.Weight));
+        effective[nameof(config.Classifications)] = JsonSerializer.SerializeToNode(
+            SurfaceScoreConfig.KnownClassifications.Order(StringComparer.Ordinal)
+                .ToDictionary(k => k, k => config.Classifications.GetValueOrDefault(k)));
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(effective.ToJsonString())))[..8];
     }
 
     /// <summary>

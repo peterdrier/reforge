@@ -22,7 +22,10 @@ internal static class AdhocProjects
             .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
             .ToArray());
 
-    public static async Task<ScoreReport> ScoreAsync(params AdhocProject[] projects)
+    public static Task<ScoreReport> ScoreAsync(params AdhocProject[] projects) =>
+        ScoreAsync(SurfaceScoreConfig.Default(), projects);
+
+    public static async Task<ScoreReport> ScoreAsync(SurfaceScoreConfig config, params AdhocProject[] projects)
     {
         var dir = Directory.CreateTempSubdirectory("reforge-adhoc-").FullName;
         try
@@ -57,7 +60,7 @@ internal static class AdhocProjects
                     .Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
                 Assert.True(errors.Count == 0, $"{project.Name} does not compile: {string.Join("; ", errors.Take(3))}");
             }
-            return await new SurfaceScoreEngine(SurfaceScoreConfig.Default(), dir).ScoreAsync(solution, CancellationToken.None);
+            return await new SurfaceScoreEngine(config, dir).ScoreAsync(solution, CancellationToken.None);
         }
         finally
         {

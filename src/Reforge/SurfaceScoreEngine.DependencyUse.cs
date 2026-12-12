@@ -94,8 +94,8 @@ public sealed partial class SurfaceScoreEngine
         INamedTypeSymbol type, Solution solution, CancellationToken ct)
     {
         var sources = InjectedSources(type);
-        foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
-            if (method.MethodKind == MethodKind.Ordinary && !method.IsImplicitlyDeclared)
+        foreach (var method in MethodBehaviourAnalyzer.SourceMethods(type))
+            if (method.MethodKind == MethodKind.Ordinary)
                 foreach (var p in method.Parameters)
                     sources.Add(new DependencySource(p.Type, $"parameter of {method.Name}", method.Locations.FirstOrDefault(l => l.IsInSource)));
         sources.AddRange(await BodySourcesAsync(type, solution, ct));
@@ -108,14 +108,14 @@ public sealed partial class SurfaceScoreEngine
         var sources = new List<DependencySource>();
         foreach (var ctor in type.Constructors)
         {
-            if (ctor.IsImplicitlyDeclared) continue;
+            if (ctor.IsImplicitlyDeclared || GeneratedCode.IsGenerated(ctor)) continue;
             var loc = ctor.Locations.FirstOrDefault(l => l.IsInSource);
             foreach (var p in ctor.Parameters)
                 sources.Add(new DependencySource(p.Type, null, loc));
         }
         foreach (var member in type.GetMembers())
         {
-            if (member.IsImplicitlyDeclared) continue;
+            if (member.IsImplicitlyDeclared || GeneratedCode.IsGenerated(member)) continue;
             var loc = member.Locations.FirstOrDefault(l => l.IsInSource);
             if (member is IFieldSymbol field)
                 sources.Add(new DependencySource(field.Type, $"field {field.Name}", loc));
@@ -141,8 +141,12 @@ public sealed partial class SurfaceScoreEngine
         foreach (var declRef in type.DeclaringSyntaxReferences)
         {
             if (await declRef.GetSyntaxAsync(ct) is not TypeDeclarationSyntax declaration) continue;
+            if (GeneratedCode.IsGenerated(type, declaration)) continue;
+            if (solution.GetDocument(declaration.SyntaxTree) is not { } doc) continue;
+            if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
             var named = new List<(TypeSyntax Type, string Via, SyntaxNode At)>();
-            foreach (var node in declaration.DescendantNodes(n => n == declaration || n is not BaseTypeDeclarationSyntax))
+            foreach (var node in GeneratedCode.HandwrittenNodes(declaration, model.Compilation,
+                n => n == declaration || n is not BaseTypeDeclarationSyntax))
             {
                 switch (node)
                 {
@@ -169,10 +173,6 @@ public sealed partial class SurfaceScoreEngine
                         break;
                 }
             }
-            if (named.Count == 0) continue;
-            if (solution.GetDocument(declaration.SyntaxTree) is not { } doc) continue;
-            if (await doc.GetSemanticModelAsync(ct) is not { } model) continue;
-
             foreach (var (typeSyntax, via, at) in named)
                 if (model.GetTypeInfo(typeSyntax, ct).Type is { } t)
                     sources.Add(new DependencySource(t, via, at.GetLocation()));

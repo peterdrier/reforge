@@ -16,7 +16,7 @@ public static class DependenciesCommand
             var symbolQuery = parseResult.GetValue(symbolArg)!;
             var limit = parseResult.GetValue(limitOption);
 
-            await SymbolCommandRunner.RunAsync("dependencies", parseResult.GetValue(solutionOption), symbolQuery, format,
+            return await SymbolCommandRunner.RunAsync("dependencies", parseResult.GetValue(solutionOption), symbolQuery, format,
                 (_, symbol, solutionDir) =>
                 {
                     if (symbol is not INamedTypeSymbol typeSymbol)

@@ -131,12 +131,16 @@ public class TransformTests
     public async Task Apply_PreservesLf_WithoutAddingABom()
     {
         using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Greeter.cs", RenameSource)]));
+        var sentinel = box.PathOf("App", "Greeter.cs.reforge-tmp");
+        byte[] sentinelBytes = [0x00, 0xFE, 0x45];
+        File.WriteAllBytes(sentinel, sentinelBytes);
 
         var report = await RunAsync(box, s => RenameCommand.PlanAsync(s, "Greeter.Old", "New", Ct), apply: true);
 
         Assert.True(report.Applied);
         Assert.Equal(N(RenameSource).Replace("Old()", "New()"), File.ReadAllText(box.PathOf("App", "Greeter.cs")));
         Assert.NotEqual(0xEF, box.Bytes("App", "Greeter.cs")[0]);
+        Assert.Equal(sentinelBytes, File.ReadAllBytes(sentinel));
     }
 
     [Fact]
@@ -163,13 +167,16 @@ public class TransformTests
             ("B.cs", "namespace App;\npublic class User { public Widget W = new Widget(); }\n")
         ]));
         var originals = new[] { box.Bytes("App", "A.cs"), box.Bytes("App", "B.cs") };
+        var sentinel = box.PathOf("App", "A.cs.reforge-tmp");
+        byte[] sentinelBytes = [0x00, 0xFE, 0x45];
+        File.WriteAllBytes(sentinel, sentinelBytes);
         var writes = 0;
 
         var report = await RunAsync(box, s => RenameCommand.PlanAsync(s, "Widget", "Gadget", Ct), apply: true,
             write: (path, bytes) =>
             {
                 if (++writes == 2) throw new IOException("disk full");
-                File.WriteAllBytes(path, bytes);
+                TransformRunner.WriteAtomically(path, bytes, overwrite: true);
             });
 
         Assert.False(report.Applied);
@@ -178,6 +185,7 @@ public class TransformTests
         Assert.Contains("Restored the 1 file(s) already written", report.Message);
         Assert.Equal(originals[0], box.Bytes("App", "A.cs"));
         Assert.Equal(originals[1], box.Bytes("App", "B.cs"));
+        Assert.Equal(sentinelBytes, File.ReadAllBytes(sentinel));
     }
 
     /// <summary>
@@ -972,6 +980,29 @@ public class TransformTests
 
         Assert.Contains("competing overload", report.Message);
         Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task RemoveParameter_RefusesUserDefinedConversionOfTupleElement()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App", [("Service.cs", """
+            public readonly struct Token
+            {
+                public static implicit operator int(Token _) { System.Console.WriteLine("converted"); return 0; }
+            }
+            public class Service
+            {
+                public static void Handle((int, int) unused) { }
+                public static void Call((Token, int) value) => Handle(value);
+            }
+            """)]));
+        var before = box.Bytes("App", "Service.cs");
+
+        var report = await RunAsync(box, s => RemoveParameterCommand.PlanAsync(s, "Service.Handle", "unused", Ct), apply: true);
+
+        Assert.False(report.Applied);
+        Assert.Contains("side effects", report.Message);
+        Assert.Equal(before, box.Bytes("App", "Service.cs"));
     }
 
     // ---------------- Helpers ----------------

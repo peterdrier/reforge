@@ -77,7 +77,7 @@ public static class SectionMetricsAnalyzer
         // Non-blank lines per file, computed once. The same file is reached through every project
         // that references its assembly, and a partial type pulls in trees the primary location
         // never names, so both the count and the dedup have to key on the path.
-        var locByFile = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var locByFile = new Dictionary<(Compilation?, SyntaxTree), int>();
 
         foreach (var c in classified)
         {
@@ -127,31 +127,34 @@ public static class SectionMetricsAnalyzer
     /// be primary, and discard the handwritten half whenever the generated one was. Methods are
     /// filtered by their own declaring tree for the same reason.
     /// </remarks>
-    private static TypeFacts? Measure(ClassifiedType c, Dictionary<string, int> locByFile, CancellationToken ct)
+    private static TypeFacts? Measure(ClassifiedType c, Dictionary<(Compilation?, SyntaxTree), int> locByFile, CancellationToken ct)
     {
         var files = new List<(string Path, int Loc)>();
         int classLoc = 0;
         bool anyDeclaration = false;
+        var compilation = (c.Type.ContainingAssembly as ISourceAssemblySymbol)?.Compilation;
 
         foreach (var reference in c.Type.DeclaringSyntaxReferences)
         {
-            var path = reference.SyntaxTree.FilePath;
-            if (GeneratedCode.IsGenerated(reference.SyntaxTree)) continue;
+            var tree = reference.SyntaxTree;
+            var path = tree.FilePath;
+            var syntax = reference.GetSyntax(ct);
+            if (GeneratedCode.IsGenerated(c.Type, syntax)) continue;
             anyDeclaration = true;
 
             if (!string.IsNullOrEmpty(path))
             {
-                if (!locByFile.TryGetValue(path, out var loc))
+                if (!locByFile.TryGetValue((compilation, tree), out var loc))
                 {
-                    loc = CountNonBlankLines(reference.SyntaxTree, ct);
-                    locByFile[path] = loc;
+                    loc = CountNonBlankLines(GeneratedCode.HandwrittenText(tree, compilation, tree.GetRoot(ct).FullSpan, ct));
+                    locByFile[(compilation, tree)] = loc;
                 }
                 files.Add((path, loc));
             }
 
             // Partial declarations sum, as classSize does.
-            if (reference.GetSyntax(ct) is TypeDeclarationSyntax declaration)
-                classLoc += ImplementationComplexity.NonBlankLines(declaration);
+            if (syntax is TypeDeclarationSyntax declaration)
+                classLoc += CountNonBlankLines(GeneratedCode.HandwrittenText(tree, compilation, declaration.FullSpan, ct));
         }
 
         if (!anyDeclaration) return null;
@@ -171,9 +174,8 @@ public static class SectionMetricsAnalyzer
             if (m.AssociatedSymbol is not null) continue;
             if (m.IsImplicitlyDeclared) continue;
 
-            var syntax = MethodSyntax(m, ct);
+            var syntax = MethodSyntax(m, ct, handwrittenOnly: true);
             if (syntax is null) continue;
-            if (GeneratedCode.IsGenerated(syntax.SyntaxTree)) continue;
             if (syntax.Body is null && syntax.ExpressionBody is null) continue;
 
             methods.Add(new MethodFact(
@@ -217,23 +219,24 @@ public static class SectionMetricsAnalyzer
     /// covers both, and falls back to the first so a genuinely bodyless method still resolves (and
     /// is then filtered by the caller).
     /// </remarks>
-    internal static BaseMethodDeclarationSyntax? MethodSyntax(IMethodSymbol m, CancellationToken ct)
+    internal static BaseMethodDeclarationSyntax? MethodSyntax(IMethodSymbol m, CancellationToken ct, bool handwrittenOnly = false)
     {
         var target = m.PartialImplementationPart ?? m;
         BaseMethodDeclarationSyntax? first = null;
         foreach (var r in target.DeclaringSyntaxReferences)
         {
             if (r.GetSyntax(ct) is not BaseMethodDeclarationSyntax bm) continue;
+            if (handwrittenOnly && GeneratedCode.IsGenerated(m, bm)) continue;
             first ??= bm;
             if (bm.Body is not null || bm.ExpressionBody is not null) return bm;
         }
         return first;
     }
 
-    private static int CountNonBlankLines(SyntaxTree tree, CancellationToken ct)
+    private static int CountNonBlankLines(string text)
     {
         int n = 0;
-        foreach (var line in tree.GetText(ct).Lines)
+        foreach (var line in Microsoft.CodeAnalysis.Text.SourceText.From(text).Lines)
             if (!string.IsNullOrWhiteSpace(line.ToString())) n++;
         return n;
     }

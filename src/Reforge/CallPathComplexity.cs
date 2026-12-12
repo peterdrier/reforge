@@ -158,7 +158,7 @@ public static class CallPathComplexity
             var root = await tree.GetRootAsync(ct);
             trees.Add((root, model));
 
-            foreach (var decl in root.DescendantNodes().OfType<BaseMethodDeclarationSyntax>())
+            foreach (var decl in GeneratedCode.HandwrittenNodes(root, compilation).OfType<BaseMethodDeclarationSyntax>())
             {
                 if (model.GetDeclaredSymbol(decl, ct) is not IMethodSymbol m) continue;
                 bool ordinary = m.MethodKind == MethodKind.Ordinary
@@ -206,7 +206,7 @@ public static class CallPathComplexity
     private static void CollectEdges(SyntaxNode root, SemanticModel model, Graph graph,
         HashSet<string> names, CancellationToken ct)
     {
-        foreach (var node in root.DescendantNodes())
+        foreach (var node in GeneratedCode.HandwrittenNodes(root, model.Compilation))
         {
             if (node is not SimpleNameSyntax name) continue;
             if (!names.Contains(name.Identifier.ValueText)) continue;

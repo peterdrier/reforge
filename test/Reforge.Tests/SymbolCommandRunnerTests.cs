@@ -100,6 +100,12 @@ public class SymbolCommandRunnerTests
 
         using var json = JsonDocument.Parse(output);
         Assert.Equal("probe", json.RootElement.GetProperty("command").GetString());
+        Assert.Equal("ambiguous", json.RootElement.GetProperty("status").GetString());
+        Assert.All(json.RootElement.GetProperty("candidates").EnumerateArray(), c =>
+        {
+            Assert.False(string.IsNullOrEmpty(c.GetProperty("project").GetString()));
+            Assert.True(c.GetProperty("line").GetInt32() > 0);
+        });
         Assert.StartsWith("Ambiguous symbol 'GetUserAsync'. Candidates: ",
             json.RootElement.GetProperty("message").GetString());
         Assert.Equal(0, calls);
@@ -133,12 +139,13 @@ public class SymbolCommandRunnerTests
         Console.SetOut(writer);
         try
         {
-            await SymbolCommandRunner.RunAsync("probe", null, query, format, (_, symbol, dir) =>
+            var exit = await SymbolCommandRunner.RunAsync("probe", null, query, format, (_, symbol, dir) =>
             {
                 calls++;
                 body?.Invoke(symbol, dir);
                 return Task.FromResult(0);
             });
+            Assert.Equal(calls == 0 ? 1 : 0, exit);
         }
         finally
         {

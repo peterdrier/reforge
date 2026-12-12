@@ -134,9 +134,18 @@ public static class SurfaceScoreCommand
                 var config = SurfaceScoreConfig.LoadOrDefault(configPath, solutionDir, out var loadedFrom);
                 config.LibraryMode |= library;
 
+                var build = await BuildInspector.InspectAsync(solution, maxBuildDiagnostics, ct);
+                if (build.Degraded && !allowDegraded)
+                {
+                    Telemetry.Log("surface-score",
+                        $"refused=degraded-build errors={build.CompilationErrorCount} unresolved={build.UnresolvedReferenceCount}",
+                        0, sw.ElapsedMilliseconds);
+                    return DegradedBuildGate.Refuse(build, "surface-score", Console.Error);
+                }
+
                 using var tokens = TokenSession.Open(countTokens, tokenCache, Console.Error);
                 var measurer = tokens.Measurer;
-                var engine = new SurfaceScoreEngine(config, solutionDir) { Tokens = measurer };
+                var engine = new SurfaceScoreEngine(config, solutionDir) { Tokens = measurer, KnownBuildHealth = build };
                 var report = await engine.ScoreAsync(solution, ct, maxBuildDiagnostics);
                 tokens.Save(Console.Error);
                 Console.Error.WriteLine($"tokens: total {report.Tokens?.Total} ({report.Tokens?.Total.Source}) requests={measurer.Requests} cacheHits={measurer.CacheHits} failures={measurer.Failures} model={measurer.Model} cache={tokens.CachePath}");
@@ -153,59 +162,24 @@ public static class SurfaceScoreCommand
                         report.Diagnostics.Add(new ScoreDiagnostic("warning", "coverage-not-found", $"Coverage report not found: {coveragePath}"));
                 }
 
-                // Build-health: when the analyzed solution did not compile cleanly the score is
-                // partial, so by default nothing is printed and the command exits 2. The
-                // diagnostics entry is still added first, so the --allow-degraded output carries
-                // the same marker in every format that it always did.
                 if (report.BuildHealth.Degraded)
                 {
                     var buildMsg = BuildInspector.DescribeDegraded(report.BuildHealth);
                     report.Diagnostics.Add(new ScoreDiagnostic("warning", "degraded-build", buildMsg));
 
-                    if (!allowDegraded)
-                    {
-                        // Return before any stdout write, including --list-groups: a section list
-                        // read off a broken compilation is as misleading as a score, and one
-                        // contract is easier to rely on than a per-flag exception.
-                        sw.Stop();
-                        Telemetry.Log("surface-score",
-                            $"refused=degraded-build errors={report.BuildHealth.CompilationErrorCount} unresolved={report.BuildHealth.UnresolvedReferenceCount}",
-                            0, sw.ElapsedMilliseconds);
-                        return DegradedBuildGate.Refuse(report.BuildHealth, "surface-score", Console.Error);
-                    }
-
                     DegradedBuildGate.Warn(report.BuildHealth, "surface-score", Console.Error);
                 }
 
-                BaselineComparison? baseline = null;
-                if (baselinePath is not null)
+                var baseline = baselinePath is null ? null : SurfaceScoreBaseline.CompareIfCompatible(report, baselinePath);
+                if (baseline is not null)
                 {
-                    if (File.Exists(baselinePath) && SurfaceScoreBaseline.VersionMismatch(baselinePath) is { } versionMessage)
-                    {
-                        Console.Error.WriteLine($"surface-score: {versionMessage}");
-                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-scoring-version", versionMessage));
-                    }
-                    else if (File.Exists(baselinePath) && SurfaceScoreBaseline.ModeMismatch(baselinePath, report.LibraryMode) is { } modeMessage)
-                    {
-                        Console.Error.WriteLine($"surface-score: {modeMessage}");
-                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-library-mode", modeMessage));
-                    }
-                    else if (File.Exists(baselinePath))
-                    {
-                        baseline = SurfaceScoreBaseline.Compare(report, baselinePath);
-                        report.SuspiciousImprovements.AddRange(baseline.Suspicious);
-                        if (baseline.BaselineAnchorsMissing)
-                            report.Diagnostics.Add(new ScoreDiagnostic("info", "baseline-anchors-missing",
-                                "Baseline JSON predates conservationAnchors (v0.19+); conservation coverage degraded to ambiguous."));
-                        if (baseline.BuildStateMismatch)
-                            report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-build-state-mismatch",
-                                baseline.BuildStateMismatchMessage!));
-                    }
-                    else
-                    {
-                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-not-found",
-                            $"--baseline '{baselinePath}' does not exist; skipping Pareto comparison."));
-                    }
+                    report.SuspiciousImprovements.AddRange(baseline.Suspicious);
+                    if (baseline.BaselineAnchorsMissing)
+                        report.Diagnostics.Add(new ScoreDiagnostic("info", "baseline-anchors-missing",
+                            "Baseline JSON predates conservationAnchors (v0.19+); conservation coverage degraded to ambiguous."));
+                    if (baseline.BuildStateMismatch)
+                        report.Diagnostics.Add(new ScoreDiagnostic("warning", "baseline-build-state-mismatch",
+                            baseline.BuildStateMismatchMessage!));
                 }
 
                 // Build a missing-group diagnostic *before* writing output so every format
@@ -252,7 +226,7 @@ public static class SurfaceScoreCommand
                     $"groups={report.Groups.Count} types={report.TypesAnalyzed} filter={(groupFilter ?? "(all)")} cfg={(loadedFrom is null ? "default" : Path.GetFileName(loadedFrom))}",
                     report.Total, sw.ElapsedMilliseconds);
 
-                return 0;
+                return baselinePath is not null && baseline is null ? 1 : 0;
             }
         });
 

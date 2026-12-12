@@ -215,7 +215,15 @@ public static class SkillCommand
         - **Qualified name:** `MyApp.Services.UserService` — partial or full namespace match
         - **Member access:** `UserService.GetUserAsync` — resolves type, then finds member
 
-        When ambiguous, reforge lists all candidates with qualified names so you can disambiguate.
+        For duplicate names across projects, qualify with a project path or unique stem,
+        e.g. `src/Beta/Beta.csproj::Common.Page` or `Beta::Common.Page`. Unknown and ambiguous
+        symbols exit 1 with JSON status `notFound` or `ambiguous`. An empty result for a resolved
+        symbol exits 0.
+
+        For `surface-score --baseline`, capture full solution JSON without `--group` and keep
+        scoring version, library mode and effective configuration identical. A refused comparison
+        exits 1. Accepted bounded trades report `tradeReason` of `cleanSplit` or `couplingFix`.
+        An inconclusive `history --blame` or a change in scoring policy exits 2.
 
         ## Options
 
@@ -282,16 +290,16 @@ public static class SkillCommand
         reforge serve --solution path/to/Solution.slnx
         ```
 
-        The server loads the workspace once and stays running. All subsequent `reforge` commands
-        auto-detect the server and relay queries — dropping response time from seconds to ~200ms.
+        The server loads the workspace once. Queries reuse it only when the requested solution
+        or filter and build configuration match. Pending edits refresh before each request.
 
-        The server writes a `.reforge-port` file in the solution directory. Commands find it
+        Each solution or filter and configuration gets its own endpoint under `.reforge-ports/`. Commands find it
         automatically via the `--solution` path or by searching upward from the working directory.
         The server auto-reloads when source files change on disk, so you don't need to restart
         it after edits.
 
-        Stop the server with `reforge stop` (or Ctrl+C). If the server was hard-killed and left
-        a stale `.reforge-port` file behind, `reforge stop` removes it. The server also
+        Stop the server with `reforge stop` (or Ctrl+C), using the same `--solution` and
+        `REFORGE_CONFIGURATION`. The stop command removes stale endpoints. The server also
         auto-shuts-down after 5 minutes of query inactivity to free memory; tune with
         `reforge serve --idle-timeout <minutes>` (0 disables).
 

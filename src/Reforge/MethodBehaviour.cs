@@ -62,7 +62,9 @@ public sealed class MethodBehaviourMap
     /// <summary>Declaring assembly + display string: the one key that survives a symbol being seen from another compilation.</summary>
     internal static string Key(ISymbol symbol)
     {
-        var s = symbol is IMethodSymbol m ? (m.ReducedFrom ?? m).OriginalDefinition : symbol.OriginalDefinition;
+        var s = symbol is IMethodSymbol m
+            ? (m.PartialDefinitionPart ?? m.ReducedFrom ?? m).OriginalDefinition
+            : symbol.OriginalDefinition;
         return $"{s.ContainingAssembly?.Name}|{s.ToDisplayString()}";
     }
 }
@@ -110,7 +112,7 @@ public static class MethodBehaviourAnalyzer
             _typeSection[MethodBehaviourMap.Key(c.Type)] = c.Group;
             _typeNames.Add(c.Type.Name);
 
-            foreach (var m in OrdinaryMethods(c.Type))
+            foreach (var m in SourceMethods(c.Type))
             {
                 var key = MethodBehaviourMap.Key(m);
                 _methodSection[key] = c.Group;
@@ -133,7 +135,7 @@ public static class MethodBehaviourAnalyzer
         /// </summary>
         private async Task<bool> OwnWriteAsync(IMethodSymbol m, INamedTypeSymbol owner, string key)
         {
-            var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct);
+            var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct, handwrittenOnly: true);
             var body = (SyntaxNode?)syntax?.Body ?? syntax?.ExpressionBody?.Expression;
             if (ImplementationComplexity.CommitsPersistentWrite(body)) _commits.Add(key);
             var model = body is null ? null : await ModelOfAsync(body.SyntaxTree);
@@ -160,7 +162,7 @@ public static class MethodBehaviourAnalyzer
                 // statements, say) still names other assemblies' symbols, and those uses count. It
                 // has no section, so it contributes no edge.
                 _sectionByAssembly.TryGetValue(doc.Project.AssemblyName, out var fromSection);
-                foreach (var name in doc.Root.DescendantNodes().OfType<SimpleNameSyntax>())
+                foreach (var name in GeneratedCode.HandwrittenNodes(doc.Root, doc.Model.Compilation).OfType<SimpleNameSyntax>())
                     RecordName(name, doc, fromSection);
             }
         }
@@ -290,12 +292,18 @@ public static class MethodBehaviourAnalyzer
 
     /// <summary>Ordinary, non-private, non-synthesized methods: the population both the census and the rules count.</summary>
     public static IEnumerable<IMethodSymbol> CorpusMethods(INamedTypeSymbol type)
-        => OrdinaryMethods(type).Where(m => m.DeclaredAccessibility != Accessibility.Private);
+        => SourceMethods(type).Where(m => m.MethodKind == MethodKind.Ordinary && m.DeclaredAccessibility != Accessibility.Private);
 
-    /// <summary>Ordinary, non-synthesized methods, private ones included: what a commit can travel through.</summary>
-    private static IEnumerable<IMethodSymbol> OrdinaryMethods(INamedTypeSymbol type)
+    /// <summary>Written methods, including private helpers and explicit implementations, supply write evidence.</summary>
+    internal static IEnumerable<IMethodSymbol> SourceMethods(INamedTypeSymbol type)
         => type.GetMembers().OfType<IMethodSymbol>()
-            .Where(m => m.MethodKind == MethodKind.Ordinary && m.AssociatedSymbol is null && !m.IsImplicitlyDeclared);
+            .Where(m => m.MethodKind is MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation
+                && m.AssociatedSymbol is null && !m.IsImplicitlyDeclared && !GeneratedCode.IsGenerated(m));
+
+    internal static IEnumerable<IMethodSymbol> ImplementedInterfaceMethods(INamedTypeSymbol type, IMethodSymbol method)
+        => type.AllInterfaces.SelectMany(i => i.GetMembers()).OfType<IMethodSymbol>()
+            .Where(im => SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(im), method)
+                && !GeneratedCode.IsGenerated(im.OriginalDefinition));
 
     /// <summary>The keys of the corpus methods that implement or override <paramref name="method"/>.</summary>
     private static IEnumerable<string> Implementations(IMethodSymbol method, INamedTypeSymbol owner, List<ClassifiedType> classes)
@@ -305,8 +313,16 @@ public static class MethodBehaviourAnalyzer
             IMethodSymbol? impl;
             if (owner.TypeKind == TypeKind.Interface)
             {
-                if (!cls.Type.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, owner.OriginalDefinition))) continue;
-                impl = cls.Type.FindImplementationForInterfaceMember(method) as IMethodSymbol;
+                foreach (var iface in cls.Type.AllInterfaces)
+                {
+                    if (!SymbolEqualityComparer.Default.Equals(iface.OriginalDefinition, owner.OriginalDefinition)) continue;
+                    foreach (var candidate in iface.GetMembers(method.Name).OfType<IMethodSymbol>())
+                        if (SymbolEqualityComparer.Default.Equals(candidate.OriginalDefinition, method.OriginalDefinition)
+                            && cls.Type.FindImplementationForInterfaceMember(candidate) is IMethodSymbol body
+                            && !GeneratedCode.IsGenerated(body))
+                            yield return MethodBehaviourMap.Key(body);
+                }
+                continue;
             }
             else
             {
@@ -315,7 +331,7 @@ public static class MethodBehaviourAnalyzer
                 impl = cls.Type.GetMembers(method.Name).OfType<IMethodSymbol>()
                     .FirstOrDefault(o => o.OverriddenMethod is { } b && SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, method.OriginalDefinition));
             }
-            if (impl is not null) yield return MethodBehaviourMap.Key(impl);
+            if (impl is not null && !GeneratedCode.IsGenerated(impl)) yield return MethodBehaviourMap.Key(impl);
         }
     }
 

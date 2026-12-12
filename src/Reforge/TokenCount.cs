@@ -430,18 +430,26 @@ public sealed class TokenCensus
     public static List<TypeText> Collect(IEnumerable<ClassifiedType> classified, CancellationToken ct)
     {
         var result = new List<TypeText>();
+        var fileText = new Dictionary<(Compilation?, SyntaxTree), string>();
         foreach (var c in classified)
         {
             var files = new List<(string, string)>();
             var spans = new List<string>();
+            var compilation = (c.Type.ContainingAssembly as ISourceAssemblySymbol)?.Compilation;
             foreach (var reference in c.Type.DeclaringSyntaxReferences)
             {
                 var tree = reference.SyntaxTree;
-                if (string.IsNullOrEmpty(tree.FilePath) || GeneratedCode.IsGenerated(tree)) continue;
-                var source = tree.GetText(ct);
-                files.Add((tree.FilePath, source.ToString()));
-                if (reference.GetSyntax(ct) is TypeDeclarationSyntax declaration)
-                    spans.Add(source.ToString(DeclarationSpan(declaration)));
+                if (string.IsNullOrEmpty(tree.FilePath)) continue;
+                var syntax = reference.GetSyntax(ct);
+                if (GeneratedCode.IsGenerated(c.Type, syntax)) continue;
+                if (!fileText.TryGetValue((compilation, tree), out var text))
+                {
+                    text = GeneratedCode.HandwrittenText(tree, compilation, tree.GetRoot(ct).FullSpan, ct);
+                    fileText.Add((compilation, tree), text);
+                }
+                files.Add((tree.FilePath, text));
+                if (syntax is TypeDeclarationSyntax declaration)
+                    spans.Add(GeneratedCode.HandwrittenText(tree, compilation, DeclarationSpan(declaration), ct));
             }
             if (files.Count == 0) continue;
             result.Add(new TypeText(c.Group, c.Type.ContainingAssembly?.Name ?? "", c.Type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),

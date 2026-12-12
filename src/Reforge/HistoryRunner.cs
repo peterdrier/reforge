@@ -689,7 +689,10 @@ internal static class HistoryCsv
 // ---------------- Blame attribution ----------------
 
 /// <summary>A commit's totals and points per rule, as <c>surface-score --format json</c> reports them.</summary>
-internal sealed record CommitScore(int Total, int Surface, int Implementation, IReadOnlyDictionary<string, int> ByRule);
+internal sealed record CommitScore(int Total, int Surface, int Implementation, IReadOnlyDictionary<string, int> ByRule,
+    string? ConfigHash = null);
+
+internal sealed record PolicyChange(string From, string Commit, string? Before, string? After);
 
 internal sealed record RuleDelta(string Rule, int Delta);
 
@@ -704,7 +707,15 @@ internal sealed record BlameCulprit(string Commit, string Date, string Subject, 
     int SurfaceDelta, int ImplementationDelta, int TotalDelta, IReadOnlyList<RuleDelta> Rules);
 
 internal sealed record BlameReport(string Base, string Head, string Mode, int CommitsInRange, int Scored,
-    int SurfaceDelta, int ImplementationDelta, int TotalDelta, IReadOnlyList<BlameCulprit> Culprits, IReadOnlyList<BlameSkip> Skipped);
+    int? SurfaceDelta, int? ImplementationDelta, int? TotalDelta, IReadOnlyList<BlameCulprit> Culprits, IReadOnlyList<BlameSkip> Skipped)
+{
+    public string? ComparedBase { get; init; }
+    public string? ComparedHead { get; init; }
+    public IReadOnlyList<PolicyChange> PolicyChanges { get; init; } = [];
+    public string Status => Scored < 2 ? "inconclusive" : PolicyChanges.Count > 0 ? "policyChanged"
+        : Skipped.Count > 0 ? "partial" : "ok";
+    public int ExitCode => TotalDelta.HasValue ? 0 : 2;
+}
 
 internal static class BlameAttribution
 {
@@ -716,7 +727,8 @@ internal static class BlameAttribution
         var root = doc.RootElement;
         var byRule = root.GetProperty("byRule").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt32(), StringComparer.Ordinal);
         return new CommitScore(root.GetProperty("total").GetInt32(), root.GetProperty("surfaceTotal").GetInt32(),
-            root.GetProperty("implementationShapeTotal").GetInt32(), byRule);
+            root.GetProperty("implementationShapeTotal").GetInt32(), byRule,
+            root.TryGetProperty("configHash", out var hash) ? hash.GetString() : null);
     }
 
     /// <summary>
@@ -728,24 +740,34 @@ internal static class BlameAttribution
     {
         var scored = chain.Select((c, i) => (Commit: c, Index: i)).Where(x => scores.ContainsKey(x.Commit.Sha)).ToList();
         var culprits = new List<BlameCulprit>();
+        var changes = new List<PolicyChange>();
         for (int k = 1; k < scored.Count; k++)
         {
             var (prev, cur) = (scored[k - 1], scored[k]);
             var (a, b) = (scores[prev.Commit.Sha], scores[cur.Commit.Sha]);
+            if (a.ConfigHash != b.ConfigHash)
+            {
+                changes.Add(new PolicyChange(prev.Commit.Sha, cur.Commit.Sha, a.ConfigHash, b.ConfigHash));
+                continue;
+            }
             int surface = b.Surface - a.Surface, implementation = b.Implementation - a.Implementation;
             if (surface <= 0 && implementation <= 0) continue;
             culprits.Add(new BlameCulprit(cur.Commit.Sha, HistoryRunner.Day(cur.Commit.Day), cur.Commit.Subject, prev.Commit.Sha,
                 cur.Index - prev.Index, surface, implementation, b.Total - a.Total, TopRises(a, b)));
         }
 
-        var (first, last) = scored.Count > 0 ? (scores[scored[0].Commit.Sha], scores[scored[^1].Commit.Sha]) : (null, null);
+        var comparable = scored.Count >= 2 && changes.Count == 0;
+        var start = comparable ? scored[0].Commit.Sha : null;
+        var end = comparable ? scored[^1].Commit.Sha : null;
+        var first = start is null ? null : scores[start];
+        var last = end is null ? null : scores[end];
         return new BlameReport(chain[0].Sha, chain[^1].Sha, mode, chain.Count - 1, scored.Count,
-            last is null ? 0 : last.Surface - first!.Surface,
-            last is null ? 0 : last.Implementation - first!.Implementation,
-            last is null ? 0 : last.Total - first!.Total,
+            last?.Surface - first?.Surface,
+            last?.Implementation - first?.Implementation,
+            last?.Total - first?.Total,
             // Stable: equal rises keep chain order.
             culprits.OrderByDescending(c => Math.Max(0, c.SurfaceDelta) + Math.Max(0, c.ImplementationDelta)).ToList(),
-            skipped);
+            skipped) { ComparedBase = start, ComparedHead = end, PolicyChanges = changes };
     }
 
     /// <summary>The rules whose points rose from <paramref name="a"/> to <paramref name="b"/>, largest first.</summary>
@@ -773,7 +795,7 @@ internal static class BlameAttribution
         }
 
         int lo = 0, hi = chain.Count - 1;
-        while (lo < hi && await At(lo) is null) lo++;
+        while (lo <= hi && await At(lo) is null) lo++;
         while (hi > lo && await At(hi) is null) hi--;
         if (lo < hi) await Split(lo, hi);
 
@@ -781,7 +803,7 @@ internal static class BlameAttribution
         {
             if (to - from <= 1) return;
             var (a, b) = (tried[from]!, tried[to]!);
-            if (b.Surface <= a.Surface && b.Implementation <= a.Implementation) return;
+            if (a.ConfigHash == b.ConfigHash && b.Surface <= a.Surface && b.Implementation <= a.Implementation) return;
             int mid = (from + to) / 2;
             int? pick = null;
             for (int d = 0; pick is null && (mid - d > from || mid + d < to); d++)

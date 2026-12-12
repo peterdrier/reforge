@@ -12,7 +12,8 @@ internal static class HistoryReportHtml
 {
     /// <summary>The columns the report reads off one history row.</summary>
     internal sealed record Row(DateTimeOffset Date, string Commit, string Section, bool Clean,
-        int? Total, int? Surface, int? Implementation, int LocProd, double CognitiveAvg, int ExportedWrites, double? TestRatio);
+        int? Total, int? Surface, int? Implementation, int LocProd, double CognitiveAvg, int ExportedWrites, double? TestRatio,
+        string Policy = "");
 
     internal sealed record Skip(string Date, string Commit, string Step, string ExitCode, string Reason);
 
@@ -32,6 +33,7 @@ internal static class HistoryReportHtml
     internal static List<Row> ParseRows(string[] header, IEnumerable<string[]> rows)
     {
         int Col(string name) => Array.IndexOf(header, name);
+        int version = Col("reforge_version"), config = Col("config_hash");
         int date = Col("commit_date"), commit = Col("commit"), section = Col("section"), clean = Col("clean"),
             total = Col("score_total"), surface = Col("score_surface"), impl = Col("score_implementation"),
             loc = Col("loc_prod"), cog = Col("cognitive_avg"), writes = Col("exported_write_methods"), ratio = Col("test_token_ratio");
@@ -46,7 +48,8 @@ internal static class HistoryReportHtml
         {
             if (!DateTimeOffset.TryParse(Cell(r, date), Inv, DateTimeStyles.None, out var when)) continue;
             list.Add(new Row(when, Cell(r, commit), Cell(r, section), Cell(r, clean) == "true",
-                Int(r, total), Int(r, surface), Int(r, impl), Int(r, loc) ?? 0, Dbl(r, cog) ?? 0, Int(r, writes) ?? 0, Dbl(r, ratio)));
+                Int(r, total), Int(r, surface), Int(r, impl), Int(r, loc) ?? 0, Dbl(r, cog) ?? 0, Int(r, writes) ?? 0, Dbl(r, ratio),
+                Cell(r, version) + "/" + Cell(r, config)));
         }
         return list;
     }
@@ -72,6 +75,12 @@ internal static class HistoryReportHtml
             .GroupBy(s => s.Commit, StringComparer.OrdinalIgnoreCase).Select(g => g.Last())
             .OrderBy(s => s.Date, StringComparer.Ordinal).ToList();
         var scored = solution.Where(r => r.Total is not null).ToList();
+        // A joined line across a pricing change would attribute it to source edits.
+        // Keep the entire CSV, but compare only the latest uninterrupted policy.
+        var latestPolicy = scored.LastOrDefault()?.Policy;
+        int changed = scored.FindLastIndex(r => r.Policy != latestPolicy) + 1;
+        if (changed > 0) scored.RemoveRange(0, changed);
+        var comparable = scored.Select(r => r.Commit).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var sb = new StringBuilder();
         sb.Append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
@@ -82,9 +91,12 @@ internal static class HistoryReportHtml
             sb.Append(" &middot; ").Append(commits.Count).Append(commits.Count == 1 ? " commit" : " commits")
               .Append(", ").Append(Day(commits[0].Date)).Append(" to ").Append(Day(commits[^1].Date));
         sb.Append("</p></header>\n");
+        if (changed > 0)
+            sb.Append("<p>Scoring policy changed. Score trends start at <code>")
+              .Append(H(Short(scored[0].Commit))).Append("</code> under the latest Reforge version and configuration.</p>\n");
 
         // ---- KPI cards ----
-        var first = scored.FirstOrDefault();
+        var first = scored.Count >= 2 ? scored[0] : null;
         var last = scored.LastOrDefault();
         sb.Append("<section class=\"kpis\">\n");
         Kpi(sb, "Total score", last?.Total, Delta(first?.Total, last?.Total));
@@ -128,12 +140,12 @@ internal static class HistoryReportHtml
             {
                 var sectionSeries = top.Select((t, i) => new Series(t.Section, i + 1,
                     commits.SelectMany(c => c.Rows.Where(r => r.Section == t.Section))
-                        .Where(r => !byScore || r.Total is not null)
+                        .Where(r => !byScore || (r.Total is not null && comparable.Contains(r.Commit)))
                         .Select(r => Pt(r, Metric(r), byScore ? "score" : "prod LOC")).ToList())).ToList();
                 Legend(sb, sectionSeries);
                 sb.Append(LineChart(sectionSeries, "Per-section " + (byScore ? "score" : "prod LOC") + " by commit date"));
             }
-            SectionTable(sb, latest, commits.SelectMany(c => c.Rows).ToList());
+            SectionTable(sb, latest, commits.Where(c => comparable.Contains(c.Commit)).SelectMany(c => c.Rows).ToList());
             sb.Append("</section>\n");
         }
 
@@ -161,7 +173,7 @@ internal static class HistoryReportHtml
         foreach (var r in latest.OrderByDescending(r => r.Total ?? int.MinValue).ThenBy(r => r.Section, StringComparer.Ordinal))
         {
             var start = all.Where(x => x.Section == r.Section && x.Total is not null).OrderBy(x => x.Date).FirstOrDefault();
-            var delta = Delta(start?.Total, r.Total);
+            var delta = start?.Commit == r.Commit ? null : Delta(start?.Total, r.Total);
             sb.Append("<tr><td>").Append(H(r.Section)).Append("</td>")
               .Append(NumCell(r.Total, r.Total?.ToString("N0", Inv)))
               .Append(NumCell(delta, delta is null ? null : Signed(delta.Value)))

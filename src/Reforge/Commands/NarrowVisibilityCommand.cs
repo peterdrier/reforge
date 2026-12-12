@@ -84,6 +84,9 @@ public static class NarrowVisibilityCommand
         if (Unsupported(symbol) is { } unsupported)
             return new TransformRefusal($"Cannot narrow '{name}': {unsupported}.");
 
+        if (await TransformRunner.DynamicCallBlockerAsync(solution, [symbol], $"narrow '{name}'", ct) is { } dynamicBlocker)
+            return new TransformRefusal(dynamicBlocker);
+
         if ((await SymbolFinder.FindImplementedInterfaceMembersAsync(symbol, solution, cancellationToken: ct)).FirstOrDefault() is { } implemented)
             return new TransformRefusal(
                 $"Cannot narrow '{name}': it implements {implemented.ToDisplayString()}, which requires it to be public.");

@@ -11,9 +11,8 @@ namespace Reforge.Commands;
 /// <c>writeCapableInterfaceUsedReadOnly</c>.
 /// </summary>
 /// <remarks>
-/// Only the declared types change. Whether the class still compiles against the narrower interface
-/// — no call to a member it lacks, no hand-off to something wanting the wider one — is the compile
-/// gate's to decide, and its diagnostic is the refusal.
+/// The declared types change, and existing calls must keep their targets. The compile gate
+/// checks that the result still compiles against the narrower interface.
 /// </remarks>
 public static class NarrowInterfaceCommand
 {
@@ -110,7 +109,94 @@ public static class NarrowInterfaceCommand
         if (found == 0)
             return new TransformRefusal(
                 $"'{type.ToDisplayString()}' holds no constructor parameter, primary constructor parameter, field or property typed as '{from.ToDisplayString()}'.");
+        after = await TransformRunner.PropagateToLinkedDocumentsAsync(solution, after, ct);
+        if (await RedirectedCallAsync(solution, after, ct) is { } redirected)
+            return new TransformRefusal(redirected);
         return new TransformPlan(after);
+    }
+
+    private static async Task<string?> RedirectedCallAsync(Solution before, Solution after, CancellationToken ct)
+    {
+        foreach (var (original, edited) in TransformBindings.AffectedDocuments(before, after))
+        {
+            var oldCalls = Calls(await original.GetSyntaxRootAsync(ct)).ToArray();
+            if (oldCalls.Length == 0) continue;
+            var newCalls = Calls(await edited.GetSyntaxRootAsync(ct)).ToArray();
+            if (oldCalls.Length != newCalls.Length || !oldCalls.Select(c => c.RawKind).SequenceEqual(newCalls.Select(c => c.RawKind)))
+                return $"Cannot narrow interface: call sites in {original.Name} could not be matched after the edit.";
+
+            var oldModel = await original.GetSemanticModelAsync(ct);
+            var newModel = await edited.GetSemanticModelAsync(ct);
+            if (oldModel is null || newModel is null) continue;
+
+            var oldBindings = new NarrowInterfaceImplicitBindings(oldModel, ct);
+            var newBindings = new NarrowInterfaceImplicitBindings(newModel, ct);
+            foreach (var (oldCall, newCall) in oldCalls.Zip(newCalls))
+            {
+                if (IsExplicitCall(oldCall))
+                {
+                    var previous = oldModel.GetSymbolInfo(oldCall, ct).Symbol;
+                    var current = newModel.GetSymbolInfo(newCall, ct).Symbol;
+                    // The compile gate reports explicit calls made invalid by the narrower types.
+                    if (previous is not null && current is not null && CallTargetKey(previous) != CallTargetKey(current)
+                        && !(TransformBindings.ConstructorDeclarationKey(previous) is { } declaration
+                            && declaration == TransformBindings.ConstructorDeclarationKey(current)))
+                        return Redirected(Location(), previous, current);
+                }
+
+                if (!NarrowInterfaceImplicitBindings.IsSite(oldCall)) continue;
+                var oldTargets = oldBindings.Targets(oldCall).ToArray();
+                var newTargets = newBindings.Targets(newCall).ToArray();
+                for (var i = 0; i < Math.Max(oldTargets.Length, newTargets.Length); i++)
+                {
+                    var previous = oldTargets.ElementAtOrDefault(i);
+                    var current = newTargets.ElementAtOrDefault(i);
+                    if (previous is not null && current is not null)
+                    {
+                        if (TransformBindings.Key(previous) != TransformBindings.Key(current))
+                            return Redirected(Location(), previous, current);
+                    }
+                    else if ((previous ?? current) is { } target && !HasBindingErrors())
+                    {
+                        return previous is null
+                            ? $"Cannot narrow interface: the implicit call at {Location()} would bind to '{target.ToDisplayString()}'."
+                            : $"Cannot narrow interface: the implicit call at {Location()} would stop calling '{target.ToDisplayString()}'.";
+                    }
+                }
+
+                if ((oldBindings.HasUnverifiedDisposal(oldCall) || newBindings.HasUnverifiedDisposal(newCall))
+                    && !oldBindings.DisposalTypes(oldCall).SequenceEqual(newBindings.DisposalTypes(newCall))
+                    && !HasBindingErrors())
+                    return $"Cannot narrow interface: the disposal target at {Location()} could not be verified after the edit.";
+
+                string Location() => TransformBindings.Where(original, oldCall);
+                bool HasBindingErrors() =>
+                    oldModel.GetDiagnostics(oldCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error)
+                    || newModel.GetDiagnostics(newCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error);
+            }
+        }
+        return null;
+
+        static string Redirected(string location, ISymbol previous, ISymbol current) =>
+            $"Cannot narrow interface: the call at {location} would bind to " +
+            $"'{current.ToDisplayString()}' instead of '{previous.ToDisplayString()}'.";
+
+        // A retyped generic holder can still use the same constructor or property declaration.
+        // Method type inference can change runtime behavior even when it selects the same declaration.
+        static string CallTargetKey(ISymbol symbol) =>
+            TransformBindings.Key(symbol is IMethodSymbol { MethodKind: not MethodKind.Constructor }
+                ? symbol
+                : symbol.OriginalDefinition);
+
+        static IEnumerable<SyntaxNode> Calls(SyntaxNode? root) =>
+            root?.DescendantNodes().Where(n => IsExplicitCall(n) || NarrowInterfaceImplicitBindings.IsSite(n)) ?? [];
+
+        static bool IsExplicitCall(SyntaxNode node) =>
+            node is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax
+                or ConstructorInitializerSyntax or ElementAccessExpressionSyntax or ElementBindingExpressionSyntax
+                or MemberAccessExpressionSyntax or MemberBindingExpressionSyntax
+                or BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax
+                or AssignmentExpressionSyntax;
     }
 
     /// <summary>

@@ -95,13 +95,9 @@ internal static class ContentsPricing
     /// </summary>
     private static List<SyntaxNode>? MethodCode(IMethodSymbol m, CancellationToken ct)
     {
-        foreach (var r in (m.PartialImplementationPart ?? m).DeclaringSyntaxReferences)
-        {
-            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
-            if (r.GetSyntax(ct) is not BaseMethodDeclarationSyntax bm) continue;
-            if (bm.Body is { } body) return new List<SyntaxNode> { body };
-            if (bm.ExpressionBody is { } arrow) return new List<SyntaxNode> { arrow };
-        }
+        var syntax = SectionMetricsAnalyzer.MethodSyntax(m, ct, handwrittenOnly: true);
+        if (syntax?.Body is { } body) return new List<SyntaxNode> { body };
+        if (syntax?.ExpressionBody is { } arrow) return new List<SyntaxNode> { arrow };
         return null;
     }
 
@@ -114,8 +110,9 @@ internal static class ContentsPricing
         var code = new List<SyntaxNode>();
         foreach (var r in member.DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
-            switch (r.GetSyntax(ct))
+            var syntax = r.GetSyntax(ct);
+            if (GeneratedCode.IsGenerated(member, syntax)) continue;
+            switch (syntax)
             {
                 case PropertyDeclarationSyntax { ExpressionBody: { } arrow }:
                     code.Add(arrow);
@@ -149,8 +146,8 @@ internal static class ContentsPricing
     {
         foreach (var r in f.DeclaringSyntaxReferences)
         {
-            if (GeneratedCode.IsGenerated(r.SyntaxTree)) continue;
-            if (r.GetSyntax(ct) is VariableDeclaratorSyntax { Initializer.Value: { } init } && HoldsDelegate(init))
+            if (r.GetSyntax(ct) is VariableDeclaratorSyntax { Initializer.Value: { } init } syntax
+                && !GeneratedCode.IsGenerated(f, syntax) && HoldsDelegate(init))
                 return new List<SyntaxNode> { init };
         }
         return null;

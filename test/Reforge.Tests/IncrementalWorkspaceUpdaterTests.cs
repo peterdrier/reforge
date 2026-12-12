@@ -354,6 +354,10 @@ public sealed class IncrementalWorkspaceUpdaterTests : IDisposable
     [InlineData("Lib/bin/Debug/A.cs", true)]
     [InlineData("Lib/obj/Debug/net10.0/Lib.AssemblyInfo.cs", true)]
     [InlineData("Lib/obj", true)]
+    [InlineData(".worktrees/task/Lib/Lib.csproj", true)]
+    [InlineData(".claude/worktrees/task/App.slnx", true)]
+    [InlineData(".git/worktrees/task", true)]
+    [InlineData("Lib/worktrees/Example.cs", false)]
     [InlineData("Lib/Binder.cs", false)]
     [InlineData("Lib/Objects/A.cs", false)]
     public void BuildOutput_IsIgnored(string relative, bool ignored) =>
@@ -363,6 +367,13 @@ public sealed class IncrementalWorkspaceUpdaterTests : IDisposable
     public void BuildOutput_IsMeasuredFromTheRoot_SoASolutionUnderABinFolderIsStillWatched()
     {
         var root = Path.Combine(_root, "bin", "Repo");
+        Assert.False(IncrementalWorkspaceUpdater.IsIgnored(root, Path.Combine(root, "Lib", "A.cs")));
+    }
+
+    [Fact]
+    public void AWorktreeServer_WatchesItsOwnSources()
+    {
+        var root = Path.Combine(_root, ".worktrees", "task");
         Assert.False(IncrementalWorkspaceUpdater.IsIgnored(root, Path.Combine(root, "Lib", "A.cs")));
     }
 }

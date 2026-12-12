@@ -41,7 +41,11 @@ public sealed partial class SurfaceScoreEngine
 
     public async Task<ScoreReport> ScoreAsync(Solution solution, CancellationToken ct, int maxBuildDiagnostics = 25)
     {
-        var report = new ScoreReport { LibraryMode = _config.LibraryMode };
+        var report = new ScoreReport
+        {
+            LibraryMode = _config.LibraryMode,
+            ConfigHash = SectionSnapshotAnalyzer.ConfigHash(_config)
+        };
         var classified = (await SolutionClassifier.ClassifyAsync(solution, _config, _solutionDirectory, ct)).ToList();
         report.TypesAnalyzed = classified.Count;
         // What "inside the solution" means for this run, computed once and passed to the passes

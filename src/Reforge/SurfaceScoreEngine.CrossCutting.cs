@@ -73,7 +73,7 @@ public sealed partial class SurfaceScoreEngine
 
             foreach (var member in c.Type.GetMembers())
             {
-                if (member is not IPropertySymbol prop) continue;
+                if (member is not IPropertySymbol prop || GeneratedCode.IsGenerated(prop)) continue;
                 if (!DbContextAnalyzer.IsDbSetType(prop.Type)) continue;
 
                 if (owners.TryGetValue(prop.Name, out var existing)
@@ -127,6 +127,7 @@ public sealed partial class SurfaceScoreEngine
         foreach (var member in type.GetMembers())
         {
             if (member.IsImplicitlyDeclared && member is not IMethodSymbol { MethodKind: MethodKind.Constructor }) continue;
+            if (GeneratedCode.IsGenerated(member)) continue;
             var held = member switch
             {
                 IFieldSymbol f => [f.Type],
@@ -155,7 +156,7 @@ public sealed partial class SurfaceScoreEngine
         var classes = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
         foreach (var c in classified)
             foreach (var t in NestedTypesAndSelf(c.Type))
-                if (t.TypeKind == TypeKind.Class) classes.Add(t);
+                if (t.TypeKind == TypeKind.Class && !GeneratedCode.IsGenerated(t)) classes.Add(t);
         if (interfaces.Count == 0 || classes.Count == 0) return;
         var productionCompilations = new Lazy<IReadOnlyList<Compilation>>(() => classified
             .Select(c => (c.Type.ContainingAssembly as ISourceAssemblySymbol)?.Compilation)
@@ -201,7 +202,7 @@ public sealed partial class SurfaceScoreEngine
         if (cls.ContainingAssembly is not ISourceAssemblySymbol { Compilation: var compilation }) return false;
         foreach (var member in cls.GetMembers())
         {
-            if (member.IsImplicitlyDeclared) continue;
+            if (member.IsImplicitlyDeclared || GeneratedCode.IsGenerated(member)) continue;
             if (member is IFieldSymbol or IPropertySymbol)
             {
                 foreach (var r in member.DeclaringSyntaxReferences)
