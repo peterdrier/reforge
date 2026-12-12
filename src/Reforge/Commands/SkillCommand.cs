@@ -215,7 +215,15 @@ public static class SkillCommand
         - **Qualified name:** `MyApp.Services.UserService` — partial or full namespace match
         - **Member access:** `UserService.GetUserAsync` — resolves type, then finds member
 
-        When ambiguous, reforge lists all candidates with qualified names so you can disambiguate.
+        For duplicate names across projects, qualify with a project path or unique stem,
+        e.g. `src/Beta/Beta.csproj::Common.Page` or `Beta::Common.Page`. Unknown and ambiguous
+        symbols exit 1 with JSON status `notFound` or `ambiguous`. An empty result for a resolved
+        symbol exits 0.
+
+        For `surface-score --baseline`, capture full solution JSON without `--group` and keep
+        scoring version, library mode and effective configuration identical. A refused comparison
+        exits 1. Accepted bounded trades report `tradeReason` of `cleanSplit` or `couplingFix`.
+        An inconclusive `history --blame` or a change in scoring policy exits 2.
 
         ## Options
 
@@ -282,8 +290,8 @@ public static class SkillCommand
         reforge serve --solution path/to/Solution.slnx
         ```
 
-        The server loads the workspace once and stays running. All subsequent `reforge` commands
-        auto-detect the server and relay queries — dropping response time from seconds to ~200ms.
+        The server loads the workspace once. Queries reuse it only when the requested solution
+        or filter and build configuration match. Pending edits refresh before each request.
 
         The server writes a `.reforge-port` file in the solution directory. Commands find it
         automatically via the `--solution` path or by searching upward from the working directory.
