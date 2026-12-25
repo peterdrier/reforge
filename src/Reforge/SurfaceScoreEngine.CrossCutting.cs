@@ -198,38 +198,71 @@ public sealed partial class SurfaceScoreEngine
     /// </summary>
     private static bool IsUnusedStub(INamedTypeSymbol cls, IReadOnlyList<Compilation> production)
     {
+        var inert = new Inert(production);
         if (cls.BaseType is { SpecialType: not SpecialType.System_Object }) return false;
         if (cls.ContainingAssembly is not ISourceAssemblySymbol { Compilation: var compilation }) return false;
         foreach (var member in cls.GetMembers())
         {
             if (member.IsImplicitlyDeclared || GeneratedCode.IsGenerated(member)) continue;
-            if (member is IFieldSymbol or IPropertySymbol)
-            {
-                foreach (var r in member.DeclaringSyntaxReferences)
-                {
-                    if (!compilation.ContainsSyntaxTree(r.SyntaxTree)) return false;
-                    var init = r.GetSyntax() switch
-                    {
-                        PropertyDeclarationSyntax p => p.Initializer?.Value,
-                        VariableDeclaratorSyntax v => v.Initializer?.Value,
-                        _ => null
-                    };
-                    if (init is not null && !IsConstantValue(init, compilation.GetSemanticModel(r.SyntaxTree)))
-                        return false;
-                }
-                continue;
-            }
+            if (member is IFieldSymbol or IPropertySymbol) continue;
             if (member is not IMethodSymbol m) return false;
             foreach (var r in m.DeclaringSyntaxReferences)
             {
                 if (!compilation.ContainsSyntaxTree(r.SyntaxTree)) return false;
-                if (!DoesNothing(r.GetSyntax(), compilation.GetSemanticModel(r.SyntaxTree))) return false;
+                if (!DoesNothing(r.GetSyntax(), compilation.GetSemanticModel(r.SyntaxTree), inert)) return false;
             }
         }
-        return !IsNamedOutsideItself(cls, production);
+        return InitializersAreConstant(cls, inert) && !IsNamedOutsideItself(cls, production);
     }
 
-    private static bool DoesNothing(SyntaxNode declaration, SemanticModel model)
+    /// <summary>What one inertness check carries: where initializers can be read, and the types already being checked.</summary>
+    private sealed record Inert(IReadOnlyList<Compilation> Production)
+    {
+        public HashSet<INamedTypeSymbol> Constructing { get; } = new(SymbolEqualityComparer.Default);
+    }
+
+    private static bool InitializersAreConstant(INamedTypeSymbol type, Inert inert)
+    {
+        foreach (var member in type.GetMembers())
+        {
+            if (member is not (IFieldSymbol or IPropertySymbol or IEventSymbol)
+                || member.IsImplicitlyDeclared || GeneratedCode.IsGenerated(member)) continue;
+            foreach (var r in member.DeclaringSyntaxReferences)
+            {
+                if (inert.Production.FirstOrDefault(c => c.ContainsSyntaxTree(r.SyntaxTree)) is not { } compilation) return false;
+                var init = r.GetSyntax() switch
+                {
+                    PropertyDeclarationSyntax p => p.Initializer?.Value,
+                    VariableDeclaratorSyntax v => v.Initializer?.Value,
+                    _ => null
+                };
+                if (init is not null && !IsConstantValue(init, compilation.GetSemanticModel(r.SyntaxTree), inert))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Whether <c>new T()</c> on a source type runs nothing: <c>T</c> and every base are source, declare no
+    /// parameterless or static constructor, and initialize their members with constant values only.
+    /// </summary>
+    private static bool ConstructsInertly(INamedTypeSymbol type, Inert inert)
+    {
+        for (var t = type; t is { SpecialType: not (SpecialType.System_Object or SpecialType.System_ValueType or SpecialType.System_Enum) }; t = t.BaseType)
+        {
+            if (!t.Locations.Any(l => l.IsInSource)
+                || t.InstanceConstructors.Any(c => c.Parameters.Length == 0 && !c.IsImplicitlyDeclared)
+                || t.StaticConstructors.Any(c => !c.IsImplicitlyDeclared))
+                return false;
+            // A type already on the path is being checked further up: `static readonly T Empty = new();`.
+            if (inert.Constructing.Add(t.OriginalDefinition) && !InitializersAreConstant(t, inert))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool DoesNothing(SyntaxNode declaration, SemanticModel model, Inert inert)
     {
         var (block, arrow) = declaration switch
         {
@@ -238,12 +271,12 @@ public sealed partial class SurfaceScoreEngine
             ArrowExpressionClauseSyntax e => (null, e),
             _ => (null, null)
         };
-        if (arrow is not null) return IsConstantValue(arrow.Expression, model);
+        if (arrow is not null) return IsConstantValue(arrow.Expression, model, inert);
         if (block is null) return declaration is AccessorDeclarationSyntax;
         return block.Statements.All(st => st switch
         {
             ReturnStatementSyntax { Expression: null } => true,
-            ReturnStatementSyntax ret => IsConstantValue(ret.Expression, model),
+            ReturnStatementSyntax ret => IsConstantValue(ret.Expression, model, inert),
             ThrowStatementSyntax => true,
             _ => false
         });
@@ -255,16 +288,16 @@ public sealed partial class SurfaceScoreEngine
     /// (<c>DateTime.UnixEpoch</c>), or a framework empty value (<c>Task.CompletedTask</c>,
     /// <c>Array.Empty&lt;T&gt;()</c>, <c>Task.FromResult(0)</c>). <c>DateTime.UtcNow</c> is not one.
     /// </summary>
-    private static bool IsConstantValue(ExpressionSyntax e, SemanticModel model) => e switch
+    private static bool IsConstantValue(ExpressionSyntax e, SemanticModel model, Inert inert) => e switch
     {
         LiteralExpressionSyntax or DefaultExpressionSyntax or ThrowExpressionSyntax => true,
-        ParenthesizedExpressionSyntax p => IsConstantValue(p.Expression, model),
-        CastExpressionSyntax c => IsConstantValue(c.Expression, model),
-        PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } n => IsConstantValue(n.Operand, model),
-        BaseObjectCreationExpressionSyntax oc => IsConstantConstruction(oc, model),
+        ParenthesizedExpressionSyntax p => IsConstantValue(p.Expression, model, inert),
+        CastExpressionSyntax c => IsConstantValue(c.Expression, model, inert),
+        PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } n => IsConstantValue(n.Operand, model, inert),
+        BaseObjectCreationExpressionSyntax oc => IsConstantConstruction(oc, model, inert),
         InvocationExpressionSyntax inv => model.GetSymbolInfo(inv).Symbol is IMethodSymbol { IsStatic: true, Name: "Empty" or "FromResult" } m
             && !m.Locations.Any(l => l.IsInSource)
-            && inv.ArgumentList.Arguments.All(a => IsConstantValue(a.Expression, model)),
+            && inv.ArgumentList.Arguments.All(a => IsConstantValue(a.Expression, model, inert)),
         IdentifierNameSyntax or MemberAccessExpressionSyntax => model.GetSymbolInfo(e).Symbol switch
         {
             IFieldSymbol { IsConst: true } => true,
@@ -277,14 +310,14 @@ public sealed partial class SurfaceScoreEngine
 
     /// <summary>
     /// Whether <c>new T(...)</c> constructs a known inert value (primitive/value type in
-    /// <c>System</c>, <c>object</c>, empty standard collection, or a pure parameterless source DTO)
+    /// <c>System</c>, <c>object</c>, empty standard collection, or a source type that <see cref="ConstructsInertly"/>)
     /// rather than an effectful external type such as <c>FileStream</c>.
     /// </summary>
-    private static bool IsConstantConstruction(BaseObjectCreationExpressionSyntax oc, SemanticModel model)
+    private static bool IsConstantConstruction(BaseObjectCreationExpressionSyntax oc, SemanticModel model, Inert inert)
     {
         if (oc.Initializer is not null) return false;
         var args = oc.ArgumentList?.Arguments;
-        if (args is not null && !args.Value.All(a => IsConstantValue(a.Expression, model))) return false;
+        if (args is not null && !args.Value.All(a => IsConstantValue(a.Expression, model, inert))) return false;
         if (model.GetTypeInfo(oc).Type is not INamedTypeSymbol type) return false;
 
         if (type.SpecialType == SpecialType.System_Object) return true;
@@ -294,7 +327,7 @@ public sealed partial class SurfaceScoreEngine
         if (ns == "System.Collections.Generic" && (args is null || args.Value.Count == 0))
             return true;
         if (type.Locations.Any(l => l.IsInSource) && (args is null || args.Value.Count == 0))
-            return type.InstanceConstructors.All(c => c.Parameters.Length > 0 || c.IsImplicitlyDeclared);
+            return ConstructsInertly(type, inert);
         return false;
     }
 

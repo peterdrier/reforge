@@ -438,6 +438,59 @@ public class AntiGamingRegressionTests
         Assert.Empty(report.Entries("oneImplementationInterface"));
     }
 
+    [Theory]
+    // Constructing the returned type runs its own initializers, its base's, and any static constructor.
+    [InlineData("public sealed class Snapshot { public DateTime Captured { get; } = DateTime.UtcNow; }", false)]
+    [InlineData("public sealed class Snapshot { private readonly Guid _id = Guid.NewGuid(); }", false)]
+    [InlineData("public class Stamped { public DateTime At = DateTime.UtcNow; } public sealed class Snapshot : Stamped { }", false)]
+    [InlineData("public class Stamped { public Stamped() => Console.WriteLine(); } public sealed class Snapshot : Stamped { }", false)]
+    [InlineData("public sealed class Snapshot { static Snapshot() => Console.WriteLine(); }", false)]
+    [InlineData("public sealed class Snapshot : Exception { }", false)]
+    // Inert all the way down, including a type that holds an instance of itself.
+    [InlineData("public class Named { public string Name = \"\"; } public sealed class Snapshot : Named { public int Count { get; } = 1; }", true)]
+    [InlineData("public sealed class Snapshot { public static readonly Snapshot Empty = new(); }", true)]
+    public async Task StubReturningAConstructedType_IsDiscardedOnlyWhenConstructionIsInert(string returned, bool discarded)
+    {
+        var app = new AdhocProject(
+            "App.Core",
+            $$"""
+            using System;
+            namespace App.Core;
+            {{returned}}
+            public interface ISnapshotSource { Snapshot Take(); }
+            public sealed class LiveSource : ISnapshotSource { public Snapshot Take() { Console.WriteLine(); return new Snapshot(); } }
+            public sealed class StubSource : ISnapshotSource { public Snapshot Take() => new Snapshot(); }
+            """,
+            []);
+
+        var report = await AdhocProjects.ScoreAsync(app);
+
+        Assert.Equal(discarded ? 1 : 0, report.Entries("oneImplementationInterface").Count());
+    }
+
+    [Theory]
+    [InlineData("public sealed class Snapshot { public string Name = \"\"; }", true)]
+    [InlineData("public sealed class Snapshot { public DateTime Captured = DateTime.UtcNow; }", false)]
+    public async Task StubReturningAnotherProjectsType_IsJudgedByThatTypesInitializers(string returned, bool discarded)
+    {
+        var contracts = new AdhocProject("App.Contracts", $"using System; namespace App.Contracts; {returned}", []);
+        var app = new AdhocProject(
+            "App.Core",
+            """
+            using System;
+            using App.Contracts;
+            namespace App.Core;
+            public interface ISnapshotSource { Snapshot Take(); }
+            public sealed class LiveSource : ISnapshotSource { public Snapshot Take() { Console.WriteLine(); return new Snapshot(); } }
+            public sealed class StubSource : ISnapshotSource { public Snapshot Take() => new Snapshot(); }
+            """,
+            ["App.Contracts"]);
+
+        var report = await AdhocProjects.ScoreAsync(contracts, app);
+
+        Assert.Equal(discarded ? 1 : 0, report.Entries("oneImplementationInterface").Count());
+    }
+
     [Fact]
     public async Task ImplementationWithEffectfulConstructorReturn_IsNotDiscardedAsStub()
     {

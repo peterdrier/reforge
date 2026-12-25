@@ -114,7 +114,7 @@ public static class MoveMethodCommand
         await move.MarkCompetingCallsAsync();
         await move.CarryNamesAsync();
         var after = await move.RewriteAsync();
-        return (await move.ConditionalCompilationRefusalAsync(after) ?? await move.ReboundAsync(after)) is { } rebound
+        return (await move.ConditionalCompilationRefusalAsync(after) ?? await move.ReboundAsync(after) ?? await move.ImportReboundAsync()) is { } rebound
             ? new TransformRefusal($"Cannot move '{name}': {rebound}")
             : new TransformPlan(after);
     }
@@ -436,6 +436,21 @@ public static class MoveMethodCommand
             foreach (var id in _plans.Keys)
                 if (await RedirectedCallAsync(after.GetDocument(id)!, moved) is { } redirected)
                     return redirected;
+            return null;
+        }
+
+        /// <summary>A using added to a file can hand one of its other calls to a closer extension method.</summary>
+        public async Task<string?> ImportReboundAsync()
+        {
+            foreach (var (id, plan) in _plans.Where(p => p.Value.Imports.Count > 0))
+                foreach (var viewId in solution.GetDocument(id)!.GetLinkedDocumentIds().Append(id))
+                {
+                    var view = solution.GetDocument(viewId)!;
+                    var root = (CompilationUnitSyntax)(await view.GetSyntaxRootAsync(ct))!;
+                    var imported = view.WithSyntaxRoot(plan.Imports.Order(StringComparer.Ordinal).Aggregate(root, TransformRunner.WithUsing));
+                    if (await NarrowInterfaceCommand.RedirectedCallAsync(view, imported, ct) is { } redirected)
+                        return $"the using it adds to {view.Name} changes that file: {redirected}";
+                }
             return null;
         }
 
