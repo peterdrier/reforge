@@ -1089,6 +1089,53 @@ public class TransformWave2Tests
         Assert.Empty(report.Edits);
     }
 
+    // `"x".Pick()` binds Wide.Picks today; importing the other namespace would hand it the closer string overload.
+    private static string Picks(string imported) => $$"""
+        namespace Wide { public static class Picks { public static int Pick(this object o) => 1; } }
+        namespace {{imported}} { public static class Narrow { public static int Pick(this string s) => 2; } }
+        """;
+
+    [Fact]
+    public async Task MoveMethod_AUsingAddedForTheBody_ThatWouldRebindAnUnrelatedCall_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [
+                ("Lib.cs", Picks("Types")),
+                ("Widget.cs", "namespace Types { public class Widget { public int Width = 3; } }"),
+                ("Src.cs", "using Types; namespace Old { public static class Source { public static int Size(Widget w) => w.Width; } }"),
+                ("Dst.cs", """
+                    using Wide;
+                    namespace New { public static class Target { } public class Other { public int Call() => "x".Pick(); } }
+                    """)
+            ]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Size", "New.Target", Ct));
+
+        Assert.Contains("Pick", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
+    [Fact]
+    public async Task MoveMethod_AUsingAddedForACaller_ThatWouldRebindAnUnrelatedCall_IsRefused()
+    {
+        using var box = await Sandbox.CreateAsync(new SandboxProject("App",
+            [
+                ("Lib.cs", Picks("New")),
+                ("Src.cs", "namespace Old { public static class Source { public static int Size() => 1; } }"),
+                ("Dst.cs", "namespace New { public static class Target { } }"),
+                ("Caller.cs", """
+                    using Old;
+                    using Wide;
+                    namespace Calls { public class Caller { public int Call() => Source.Size() + "x".Pick(); } }
+                    """)
+            ]));
+
+        var report = await RunAsync(box, s => MoveMethodCommand.PlanAsync(s, "Source.Size", "New.Target", Ct));
+
+        Assert.Contains("Pick", report.Message);
+        Assert.Empty(report.Edits);
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<TransformReport> RunAsync(Sandbox box, Func<Solution, Task<TransformResult>> plan,

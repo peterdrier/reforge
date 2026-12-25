@@ -110,75 +110,77 @@ public static class NarrowInterfaceCommand
             return new TransformRefusal(
                 $"'{type.ToDisplayString()}' holds no constructor parameter, primary constructor parameter, field or property typed as '{from.ToDisplayString()}'.");
         after = await TransformRunner.PropagateToLinkedDocumentsAsync(solution, after, ct);
-        if (await RedirectedCallAsync(solution, after, ct) is { } redirected)
-            return new TransformRefusal(redirected);
+        foreach (var (original, edited) in TransformBindings.AffectedDocuments(solution, after))
+            if (await RedirectedCallAsync(original, edited, ct) is { } redirected)
+                return new TransformRefusal($"Cannot narrow interface: {redirected}");
         return new TransformPlan(after);
     }
 
-    private static async Task<string?> RedirectedCallAsync(Solution before, Solution after, CancellationToken ct)
+    /// <summary>
+    /// The first call of <paramref name="original"/> that binds differently in <paramref name="edited"/>, which holds
+    /// the same calls in the same order; null when none.
+    /// </summary>
+    internal static async Task<string?> RedirectedCallAsync(Document original, Document edited, CancellationToken ct)
     {
-        foreach (var (original, edited) in TransformBindings.AffectedDocuments(before, after))
+        var oldCalls = Calls(await original.GetSyntaxRootAsync(ct)).ToArray();
+        if (oldCalls.Length == 0) return null;
+        var newCalls = Calls(await edited.GetSyntaxRootAsync(ct)).ToArray();
+        if (oldCalls.Length != newCalls.Length || !oldCalls.Select(c => c.RawKind).SequenceEqual(newCalls.Select(c => c.RawKind)))
+            return $"call sites in {original.Name} could not be matched after the edit.";
+
+        var oldModel = await original.GetSemanticModelAsync(ct);
+        var newModel = await edited.GetSemanticModelAsync(ct);
+        if (oldModel is null || newModel is null) return null;
+
+        var oldBindings = new NarrowInterfaceImplicitBindings(oldModel, ct);
+        var newBindings = new NarrowInterfaceImplicitBindings(newModel, ct);
+        foreach (var (oldCall, newCall) in oldCalls.Zip(newCalls))
         {
-            var oldCalls = Calls(await original.GetSyntaxRootAsync(ct)).ToArray();
-            if (oldCalls.Length == 0) continue;
-            var newCalls = Calls(await edited.GetSyntaxRootAsync(ct)).ToArray();
-            if (oldCalls.Length != newCalls.Length || !oldCalls.Select(c => c.RawKind).SequenceEqual(newCalls.Select(c => c.RawKind)))
-                return $"Cannot narrow interface: call sites in {original.Name} could not be matched after the edit.";
-
-            var oldModel = await original.GetSemanticModelAsync(ct);
-            var newModel = await edited.GetSemanticModelAsync(ct);
-            if (oldModel is null || newModel is null) continue;
-
-            var oldBindings = new NarrowInterfaceImplicitBindings(oldModel, ct);
-            var newBindings = new NarrowInterfaceImplicitBindings(newModel, ct);
-            foreach (var (oldCall, newCall) in oldCalls.Zip(newCalls))
+            if (IsExplicitCall(oldCall))
             {
-                if (IsExplicitCall(oldCall))
+                var previous = oldModel.GetSymbolInfo(oldCall, ct).Symbol;
+                var current = newModel.GetSymbolInfo(newCall, ct).Symbol;
+                // The compile gate reports explicit calls made invalid by the narrower types.
+                if (previous is not null && current is not null && CallTargetKey(previous) != CallTargetKey(current)
+                    && !(TransformBindings.ConstructorDeclarationKey(previous) is { } declaration
+                        && declaration == TransformBindings.ConstructorDeclarationKey(current)))
+                    return Redirected(Location(), previous, current);
+            }
+
+            if (!NarrowInterfaceImplicitBindings.IsSite(oldCall)) continue;
+            var oldTargets = oldBindings.Targets(oldCall).ToArray();
+            var newTargets = newBindings.Targets(newCall).ToArray();
+            for (var i = 0; i < Math.Max(oldTargets.Length, newTargets.Length); i++)
+            {
+                var previous = oldTargets.ElementAtOrDefault(i);
+                var current = newTargets.ElementAtOrDefault(i);
+                if (previous is not null && current is not null)
                 {
-                    var previous = oldModel.GetSymbolInfo(oldCall, ct).Symbol;
-                    var current = newModel.GetSymbolInfo(newCall, ct).Symbol;
-                    // The compile gate reports explicit calls made invalid by the narrower types.
-                    if (previous is not null && current is not null && CallTargetKey(previous) != CallTargetKey(current)
-                        && !(TransformBindings.ConstructorDeclarationKey(previous) is { } declaration
-                            && declaration == TransformBindings.ConstructorDeclarationKey(current)))
+                    if (TransformBindings.Key(previous) != TransformBindings.Key(current))
                         return Redirected(Location(), previous, current);
                 }
-
-                if (!NarrowInterfaceImplicitBindings.IsSite(oldCall)) continue;
-                var oldTargets = oldBindings.Targets(oldCall).ToArray();
-                var newTargets = newBindings.Targets(newCall).ToArray();
-                for (var i = 0; i < Math.Max(oldTargets.Length, newTargets.Length); i++)
+                else if ((previous ?? current) is { } target && !HasBindingErrors())
                 {
-                    var previous = oldTargets.ElementAtOrDefault(i);
-                    var current = newTargets.ElementAtOrDefault(i);
-                    if (previous is not null && current is not null)
-                    {
-                        if (TransformBindings.Key(previous) != TransformBindings.Key(current))
-                            return Redirected(Location(), previous, current);
-                    }
-                    else if ((previous ?? current) is { } target && !HasBindingErrors())
-                    {
-                        return previous is null
-                            ? $"Cannot narrow interface: the implicit call at {Location()} would bind to '{target.ToDisplayString()}'."
-                            : $"Cannot narrow interface: the implicit call at {Location()} would stop calling '{target.ToDisplayString()}'.";
-                    }
+                    return previous is null
+                        ? $"the implicit call at {Location()} would bind to '{target.ToDisplayString()}'."
+                        : $"the implicit call at {Location()} would stop calling '{target.ToDisplayString()}'.";
                 }
-
-                if ((oldBindings.HasUnverifiedDisposal(oldCall) || newBindings.HasUnverifiedDisposal(newCall))
-                    && !oldBindings.DisposalTypes(oldCall).SequenceEqual(newBindings.DisposalTypes(newCall))
-                    && !HasBindingErrors())
-                    return $"Cannot narrow interface: the disposal target at {Location()} could not be verified after the edit.";
-
-                string Location() => TransformBindings.Where(original, oldCall);
-                bool HasBindingErrors() =>
-                    oldModel.GetDiagnostics(oldCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error)
-                    || newModel.GetDiagnostics(newCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error);
             }
+
+            if ((oldBindings.HasUnverifiedDisposal(oldCall) || newBindings.HasUnverifiedDisposal(newCall))
+                && !oldBindings.DisposalTypes(oldCall).SequenceEqual(newBindings.DisposalTypes(newCall))
+                && !HasBindingErrors())
+                return $"the disposal target at {Location()} could not be verified after the edit.";
+
+            string Location() => TransformBindings.Where(original, oldCall);
+            bool HasBindingErrors() =>
+                oldModel.GetDiagnostics(oldCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error)
+                || newModel.GetDiagnostics(newCall.Span, ct).Any(d => d.Severity == DiagnosticSeverity.Error);
         }
         return null;
 
         static string Redirected(string location, ISymbol previous, ISymbol current) =>
-            $"Cannot narrow interface: the call at {location} would bind to " +
+            $"the call at {location} would bind to " +
             $"'{current.ToDisplayString()}' instead of '{previous.ToDisplayString()}'.";
 
         // A retyped generic holder can still use the same constructor or property declaration.
